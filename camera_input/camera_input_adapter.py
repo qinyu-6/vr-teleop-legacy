@@ -158,7 +158,7 @@ class CameraInputAdapter:
         # 核心映射
         delta_z = self._last_smoothed_z - self._initial_depth
         x_m = delta_z * DEPTH_SCALE      
-        y_m = -(wrist.x - self._initial_wrist_x) * SCALE_XY  
+        y_m = (wrist.x - self._initial_wrist_x) * SCALE_XY  
         z_m = -(wrist.y - self._initial_wrist_y) * SCALE_XY  
 
         self._latest_wrist_pos_m = np.array([x_m, y_m, z_m], dtype=np.float64)
