@@ -1,8 +1,6 @@
 """
-摄像头输入适配器：把 MediaPipe 关键点 + Astra Pro 深度，
-转换成 teleop_sim.py 期望的 VR 输入格式（米制位姿 + 21x3 关键点 + pinch）。
+摄像头输入适配器：增强左右幅度，优化前后深度识别
 """
-
 from collections import deque
 import cv2
 import numpy as np
@@ -10,26 +8,26 @@ import mediapipe as mp
 from openni import openni2
 
 REDIST_PATH = "/home/ljl/project/lingqiaoshou/vr_teleop-master/camera_input/OpenNI-Linux-x64-2.3/Redist"
-COLOR_DEVICE = 2
+COLOR_DEVICE = 0 # 注意这里是 0（你的 Astra 设备号）
 
 Y_OFFSET = 0
 SAMPLE_RADIUS = 3
 Z_HISTORY_LEN = 10
-
 MIN_VALID_Z_MM = 500
 MAX_VALID_Z_MM = 1400
 MAX_JUMP_MM = 500
 UNLOCK_FRAMES = 8
 FAR_Z_MAX_MM = 2500.0
 
-# 映射缩放系数（决定机械臂运动幅度，越大越灵敏）
-SCALE_XY = 0.3   
-DEPTH_SCALE = 0.3 
+# --- 调参区 ---
+SCALE_XY = 3.0    # 左右、上下幅度变大
+DEPTH_SCALE = 1.5 # 前后幅度变大
 SHOW_DEBUG_VIEW = True
 
 class CameraInputAdapter:
     def __init__(self, camera_id=COLOR_DEVICE):
         openni2.initialize(REDIST_PATH)
+        
         self._dev = openni2.Device.open_any()
         self._depth_stream = self._dev.create_depth_stream()
         self._depth_stream.start()
@@ -43,10 +41,8 @@ class CameraInputAdapter:
 
         self._mp_hands = mp.solutions.hands
         self._hands = self._mp_hands.Hands(
-            static_image_mode=False,
-            max_num_hands=1,
-            min_detection_confidence=0.5,
-            min_tracking_confidence=0.4,
+            static_image_mode=False, max_num_hands=1,
+            min_detection_confidence=0.5, min_tracking_confidence=0.4,
         )
         self._mp_draw = mp.solutions.drawing_utils
 
@@ -60,7 +56,6 @@ class CameraInputAdapter:
         self._latest_wrist_pos_m = None
         self._latest_pinch = None
         
-        # 手部初始位置归零缓存
         self._initial_depth = None
         self._initial_wrist_x = None
         self._initial_wrist_y = None
@@ -71,8 +66,7 @@ class CameraInputAdapter:
         y0, y1 = max(0, cy - radius), min(h, cy + radius + 1)
         patch = depth_mm[y0:y1, x0:x1]
         valid = patch[patch > 0]
-        if valid.size == 0:
-            return 0.0
+        if valid.size == 0: return 0.0
         return float(np.median(valid))
 
     def _sample_multi_point(self, depth_mm, points):
@@ -89,7 +83,6 @@ class CameraInputAdapter:
     def poll(self) -> bool:
         ret, color = self._cap.read()
         if not ret: return False
-
         dframe = self._depth_stream.read_frame()
         depth = np.frombuffer(dframe.get_buffer_as_uint16(), dtype=np.uint16)
         depth = depth.reshape((dframe.height, dframe.width)).astype(np.float32)
@@ -97,9 +90,7 @@ class CameraInputAdapter:
         rgb = cv2.cvtColor(color, cv2.COLOR_BGR2RGB)
         results = self._hands.process(rgb)
 
-        if SHOW_DEBUG_VIEW:
-            vis = color.copy()
-
+        if SHOW_DEBUG_VIEW: vis = color.copy()
         if not results.multi_hand_landmarks:
             self._latest_wrist_pos_m = None
             if SHOW_DEBUG_VIEW:
@@ -110,7 +101,6 @@ class CameraInputAdapter:
 
         lm = results.multi_hand_landmarks[0]
         h, w = color.shape[:2]
-
         self._latest_landmarks_21x3 = np.array([[p.x, p.y, p.z] for p in lm.landmark], dtype=np.float32)
 
         thumb_tip = self._latest_landmarks_21x3[4, :2]
@@ -160,17 +150,16 @@ class CameraInputAdapter:
             self._latest_wrist_pos_m = None
             return False
 
-        # 记录第一帧的位置作为原点
         if self._initial_depth is None:
             self._initial_depth = self._last_smoothed_z
             self._initial_wrist_x = wrist.x
             self._initial_wrist_y = wrist.y
 
-        # 核心映射：使用相对初始帧的变化量（残差）
+        # 核心映射
         delta_z = self._last_smoothed_z - self._initial_depth
-        x_m = delta_z * DEPTH_SCALE
-        y_m = (wrist.x - self._initial_wrist_x) * SCALE_XY
-        z_m = -(wrist.y - self._initial_wrist_y) * SCALE_XY
+        x_m = delta_z * DEPTH_SCALE      
+        y_m = -(wrist.x - self._initial_wrist_x) * SCALE_XY  
+        z_m = -(wrist.y - self._initial_wrist_y) * SCALE_XY  
 
         self._latest_wrist_pos_m = np.array([x_m, y_m, z_m], dtype=np.float64)
 
@@ -180,7 +169,6 @@ class CameraInputAdapter:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
             cv2.imshow("Camera Input", vis)
             if cv2.waitKey(1) & 0xFF == ord('q'): raise KeyboardInterrupt
-
         return True
 
     def get_wrist_pose(self, side="right"):
