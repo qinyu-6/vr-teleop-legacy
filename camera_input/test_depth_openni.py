@@ -1,7 +1,7 @@
 """
 OpenNI2 深度 + MediaPipe 手腕采样测试。
 彩色走 OpenCV /dev/video2，深度走 OpenNI2，开启 D2C 对齐。
-多点采样投票 + 时域平滑 + 跳变检测 + 丢帧缓存。
+多点采样投票 + 时域平滑 + 跳变检测（带连续一致帧解锁）+ 丢帧缓存。
 """
 
 import os
@@ -15,25 +15,17 @@ from openni import openni2
 REDIST_PATH = "/home/ljl/project/lingqiaoshou/vr_teleop-master/camera_input/OpenNI-Linux-x64-2.3/Redist"
 COLOR_DEVICE = 2
 
-# D2C 偏移补偿，默认 0；若蓝点明显偏离手腕再微调（±5~10）
 Y_OFFSET = 0
-
-# 局部采样窗口半径
 SAMPLE_RADIUS = 3
-
-# 时域平滑窗口
 Z_HISTORY_LEN = 10
 
-# Astra Pro 深度有效范围（毫米）
-MIN_VALID_Z_MM = 600
-MAX_VALID_Z_MM = 1500
-
-# 帧间跳变阈值（毫米）
-MAX_JUMP_MM = 300
+MIN_VALID_Z_MM = 500
+MAX_VALID_Z_MM = 2500
+MAX_JUMP_MM = 500          # 单帧跳变阈值放宽
+UNLOCK_FRAMES = 8          # 连续多少帧一致则强制解锁
 
 
 def sample_depth_median(depth_mm, cx, cy, radius=SAMPLE_RADIUS):
-    """在 (cx, cy) 周围取有效深度值的中位数。"""
     h, w = depth_mm.shape
     x0, x1 = max(0, cx - radius), min(w, cx + radius + 1)
     y0, y1 = max(0, cy - radius), min(h, cy + radius + 1)
@@ -45,10 +37,6 @@ def sample_depth_median(depth_mm, cx, cy, radius=SAMPLE_RADIUS):
 
 
 def sample_multi_point(depth_mm, points, radius=SAMPLE_RADIUS):
-    """
-    points: [(x,y), ...] 多个候选采样点。
-    返回所有有效点深度的中位数；全部无效返回 0。
-    """
     h, w = depth_mm.shape
     vals = []
     for (px, py) in points:
@@ -93,6 +81,9 @@ def main():
     last_wrist = None
     last_smoothed_z = 0.0
 
+    # 连续一致帧解锁机制
+    pending_vals = deque(maxlen=UNLOCK_FRAMES)
+
     print("按 q 退出")
     try:
         while True:
@@ -120,9 +111,7 @@ def main():
                 lm = results.multi_hand_landmarks[0]
                 mp_draw.draw_landmarks(color, lm, mp_hands.HAND_CONNECTIONS)
 
-                # 候选采样点：手腕(0)、手掌中心(9 中指 MCP)、食指 MCP(5)
-                idx_list = [0, 9, 5]
-                for idx in idx_list:
+                for idx in [0, 9, 5]:
                     p = lm.landmark[idx]
                     px = int(p.x * w)
                     py = int(p.y * h) + Y_OFFSET
@@ -139,13 +128,30 @@ def main():
                         detected = True
                         z_history.append(z_mm)
                         last_wrist = (cx, cy)
+                        pending_vals.clear()
                     else:
-                        print(f"跳变丢弃: z_raw={z_mm/1000.0:.3f} prev={last_smoothed_z:.3f}")
+                        # 与当前平滑值差距大，先挂起观察
+                        pending_vals.append(z_mm)
+                        if len(pending_vals) == UNLOCK_FRAMES:
+                            spread = max(pending_vals) - min(pending_vals)
+                            # 连续 N 帧彼此一致，说明是真移动，不是噪声
+                            if spread < MAX_JUMP_MM:
+                                z_history.clear()
+                                z_history.extend(pending_vals)
+                                last_wrist = (cx, cy)
+                                detected = True
+                                pending_vals.clear()
+                                print(f"跳变解锁: 新基准={np.median(z_history)/1000.0:.3f} m")
+                            else:
+                                print(f"跳变丢弃(不一致): "
+                                      f"z_raw={z_mm/1000.0:.3f} prev={last_smoothed_z:.3f}")
+                        else:
+                            print(f"跳变挂起({len(pending_vals)}/{UNLOCK_FRAMES}): "
+                                  f"z_raw={z_mm/1000.0:.3f} prev={last_smoothed_z:.3f}")
 
             if len(z_history) > 0:
                 last_smoothed_z = float(np.median(z_history)) / 1000.0
 
-            # 可视化采样点（蓝色实心点）
             for (px, py) in sample_points:
                 if 0 <= px < w and 0 <= py < h:
                     cv2.circle(color, (px, py), 4, (255, 0, 0), -1)
@@ -167,7 +173,7 @@ def main():
                 cv2.putText(color, "NO HAND", (10, 30),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
 
-            cv2.imshow("Depth + Wrist (multi-point)", color)
+            cv2.imshow("Depth + Wrist (unlock)", color)
             if cv2.waitKey(1) & 0xFF == ord('q'):
                 break
     finally:
