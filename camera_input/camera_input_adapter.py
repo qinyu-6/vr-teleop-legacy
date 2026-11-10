@@ -3,9 +3,7 @@
 转换成 teleop_sim.py 期望的 VR 输入格式（米制位姿 + 21x3 关键点 + pinch）。
 """
 
-import os
 from collections import deque
-
 import cv2
 import numpy as np
 import mediapipe as mp
@@ -24,27 +22,20 @@ MAX_JUMP_MM = 500
 UNLOCK_FRAMES = 8
 FAR_Z_MAX_MM = 2500.0
 
-# 图像归一化坐标到米制的缩放：0~1 对应 0.5m 工作空间
-SCALE_XY = 0.5
-
-# 是否显示摄像头调试窗口
+# 映射缩放系数（决定机械臂运动幅度，越大越灵敏）
+SCALE_XY = 0.3   
+DEPTH_SCALE = 0.3 
 SHOW_DEBUG_VIEW = True
 
-
 class CameraInputAdapter:
-    """暴露和 avp_input / pico4_input 相同的接口。"""
-
     def __init__(self, camera_id=COLOR_DEVICE):
         openni2.initialize(REDIST_PATH)
         self._dev = openni2.Device.open_any()
         self._depth_stream = self._dev.create_depth_stream()
         self._depth_stream.start()
-        if self._dev.is_image_registration_mode_supported(
-            openni2.IMAGE_REGISTRATION_DEPTH_TO_COLOR
-        ):
-            self._dev.set_image_registration_mode(
-                openni2.IMAGE_REGISTRATION_DEPTH_TO_COLOR
-            )
+        
+        if self._dev.is_image_registration_mode_supported(openni2.IMAGE_REGISTRATION_DEPTH_TO_COLOR):
+            self._dev.set_image_registration_mode(openni2.IMAGE_REGISTRATION_DEPTH_TO_COLOR)
 
         self._cap = cv2.VideoCapture(camera_id, cv2.CAP_V4L2)
         self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
@@ -68,6 +59,11 @@ class CameraInputAdapter:
         self._latest_landmarks_21x3 = None
         self._latest_wrist_pos_m = None
         self._latest_pinch = None
+        
+        # 手部初始位置归零缓存
+        self._initial_depth = None
+        self._initial_wrist_x = None
+        self._initial_wrist_y = None
 
     def _sample_depth_median(self, depth_mm, cx, cy, radius=SAMPLE_RADIUS):
         h, w = depth_mm.shape
@@ -83,20 +79,16 @@ class CameraInputAdapter:
         vals = []
         h, w = depth_mm.shape
         for (px, py) in points:
-            if not (0 <= px < w and 0 <= py < h):
-                continue
+            if not (0 <= px < w and 0 <= py < h): continue
             v = self._sample_depth_median(depth_mm, px, py)
             if MIN_VALID_Z_MM <= v <= MAX_VALID_Z_MM:
                 vals.append(v)
-        if not vals:
-            return 0.0
+        if not vals: return 0.0
         return float(np.median(vals))
 
     def poll(self) -> bool:
-        """读一帧、跑 MediaPipe、更新深度。返回是否检测到手。按 q 抛 KeyboardInterrupt。"""
         ret, color = self._cap.read()
-        if not ret:
-            return False
+        if not ret: return False
 
         dframe = self._depth_stream.read_frame()
         depth = np.frombuffer(dframe.get_buffer_as_uint16(), dtype=np.uint16)
@@ -105,23 +97,21 @@ class CameraInputAdapter:
         rgb = cv2.cvtColor(color, cv2.COLOR_BGR2RGB)
         results = self._hands.process(rgb)
 
+        if SHOW_DEBUG_VIEW:
+            vis = color.copy()
+
         if not results.multi_hand_landmarks:
+            self._latest_wrist_pos_m = None
             if SHOW_DEBUG_VIEW:
-                cv2.putText(color, "NO HAND", (10, 30),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
-                cv2.imshow("Camera Input", color)
-                key = cv2.waitKey(1) & 0xFF
-                if key == ord('q'):
-                    raise KeyboardInterrupt
+                cv2.putText(vis, "NO HAND", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+                cv2.imshow("Camera Input", vis)
+                if cv2.waitKey(1) & 0xFF == ord('q'): raise KeyboardInterrupt
             return False
 
         lm = results.multi_hand_landmarks[0]
         h, w = color.shape[:2]
-        dh, dw = depth.shape
 
-        self._latest_landmarks_21x3 = np.array(
-            [[p.x, p.y, p.z] for p in lm.landmark], dtype=np.float32
-        )
+        self._latest_landmarks_21x3 = np.array([[p.x, p.y, p.z] for p in lm.landmark], dtype=np.float32)
 
         thumb_tip = self._latest_landmarks_21x3[4, :2]
         index_tip = self._latest_landmarks_21x3[8, :2]
@@ -168,43 +158,33 @@ class CameraInputAdapter:
 
         if self._last_smoothed_z <= 0:
             self._latest_wrist_pos_m = None
-            if SHOW_DEBUG_VIEW:
-                cv2.putText(color, "NO DEPTH", (10, 30),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
-                cv2.imshow("Camera Input", color)
-                key = cv2.waitKey(1) & 0xFF
-                if key == ord('q'):
-                    raise KeyboardInterrupt
             return False
 
-        z_m = self._last_smoothed_z
-        self._latest_wrist_pos_m = np.array([
-            z_m,
-            (wrist.x - 0.5) * SCALE_XY,
-            -(wrist.y - 0.5) * SCALE_XY,
-        ], dtype=np.float64)
+        # 记录第一帧的位置作为原点
+        if self._initial_depth is None:
+            self._initial_depth = self._last_smoothed_z
+            self._initial_wrist_x = wrist.x
+            self._initial_wrist_y = wrist.y
+
+        # 核心映射：使用相对初始帧的变化量（残差）
+        delta_z = self._last_smoothed_z - self._initial_depth
+        x_m = delta_z * DEPTH_SCALE
+        y_m = (wrist.x - self._initial_wrist_x) * SCALE_XY
+        z_m = -(wrist.y - self._initial_wrist_y) * SCALE_XY
+
+        self._latest_wrist_pos_m = np.array([x_m, y_m, z_m], dtype=np.float64)
 
         if SHOW_DEBUG_VIEW:
-            vis = color.copy()
             self._mp_draw.draw_landmarks(vis, lm, self._mp_hands.HAND_CONNECTIONS)
-            cv2.circle(vis, (cx, cy), 12, (0, 0, 255), 2)
-            cv2.putText(
-                vis,
-                f"z={z_m:.3f}m  pos=({self._latest_wrist_pos_m[0]:.2f},"
-                f"{self._latest_wrist_pos_m[1]:.2f},"
-                f"{self._latest_wrist_pos_m[2]:.2f})",
-                (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2,
-            )
+            cv2.putText(vis, f"delta_pos=({x_m:.2f},{y_m:.2f},{z_m:.2f})", (10, 30), 
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
             cv2.imshow("Camera Input", vis)
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord('q'):
-                raise KeyboardInterrupt
+            if cv2.waitKey(1) & 0xFF == ord('q'): raise KeyboardInterrupt
 
         return True
 
     def get_wrist_pose(self, side="right"):
-        if self._latest_wrist_pos_m is None:
-            return None
+        if self._latest_wrist_pos_m is None: return None
         quat = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
         return self._latest_wrist_pos_m.copy(), quat
 
