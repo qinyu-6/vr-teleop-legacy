@@ -1,7 +1,7 @@
 """
 OpenNI2 深度 + MediaPipe 手腕采样测试。
 彩色走 OpenCV /dev/video2，深度走 OpenNI2，开启 D2C 对齐。
-针对 Astra Pro 的已知 Y 偏移做补偿，并加入时域平滑与丢帧缓存。
+多点采样投票 + 时域平滑 + 跳变检测 + 丢帧缓存。
 """
 
 import os
@@ -15,18 +15,21 @@ from openni import openni2
 REDIST_PATH = "/home/ljl/project/lingqiaoshou/vr_teleop-master/camera_input/OpenNI-Linux-x64-2.3/Redist"
 COLOR_DEVICE = 2
 
-# Astra Pro D2C 已知 Y 方向偏移，社区反馈约 8~12 像素
-Y_OFFSET = 10
+# D2C 偏移补偿，默认 0；若蓝点明显偏离手腕再微调（±5~10）
+Y_OFFSET = 0
 
-# 局部采样窗口半径（空间中值）
+# 局部采样窗口半径
 SAMPLE_RADIUS = 3
 
 # 时域平滑窗口
 Z_HISTORY_LEN = 10
 
-# Astra Pro 深度有效范围（毫米），低于此值视为不可用
+# Astra Pro 深度有效范围（毫米）
 MIN_VALID_Z_MM = 600
-MAX_VALID_Z_MM = 8000
+MAX_VALID_Z_MM = 1500
+
+# 帧间跳变阈值（毫米）
+MAX_JUMP_MM = 300
 
 
 def sample_depth_median(depth_mm, cx, cy, radius=SAMPLE_RADIUS):
@@ -39,6 +42,24 @@ def sample_depth_median(depth_mm, cx, cy, radius=SAMPLE_RADIUS):
     if valid.size == 0:
         return 0.0
     return float(np.median(valid))
+
+
+def sample_multi_point(depth_mm, points, radius=SAMPLE_RADIUS):
+    """
+    points: [(x,y), ...] 多个候选采样点。
+    返回所有有效点深度的中位数；全部无效返回 0。
+    """
+    h, w = depth_mm.shape
+    vals = []
+    for (px, py) in points:
+        if not (0 <= px < w and 0 <= py < h):
+            continue
+        v = sample_depth_median(depth_mm, px, py, radius)
+        if MIN_VALID_Z_MM <= v <= MAX_VALID_Z_MM:
+            vals.append(v)
+    if not vals:
+        return 0.0
+    return float(np.median(vals))
 
 
 def main():
@@ -68,10 +89,9 @@ def main():
     )
     mp_draw = mp.solutions.drawing_utils
 
-    # 时域平滑与缓存
     z_history = deque(maxlen=Z_HISTORY_LEN)
-    last_wrist = None          # (cx, cy)
-    last_smoothed_z = 0.0      # 米
+    last_wrist = None
+    last_smoothed_z = 0.0
 
     print("按 q 退出")
     try:
@@ -93,41 +113,51 @@ def main():
 
             detected = False
             cx = cy = 0
+            z_mm = 0.0
+            sample_points = []
 
             if results.multi_hand_landmarks:
                 lm = results.multi_hand_landmarks[0]
                 mp_draw.draw_landmarks(color, lm, mp_hands.HAND_CONNECTIONS)
 
+                # 候选采样点：手腕(0)、手掌中心(9 中指 MCP)、食指 MCP(5)
+                idx_list = [0, 9, 5]
+                for idx in idx_list:
+                    p = lm.landmark[idx]
+                    px = int(p.x * w)
+                    py = int(p.y * h) + Y_OFFSET
+                    sample_points.append((px, py))
+
                 wrist = lm.landmark[0]
                 cx, cy = int(wrist.x * w), int(wrist.y * h)
 
-                # Y 偏移补偿后采样
-                sample_x = cx
-                sample_y = cy + Y_OFFSET
+                z_mm = sample_multi_point(depth_mm, sample_points)
 
-                if 0 <= sample_x < dw and 0 <= sample_y < dh:
-                    z_mm = sample_depth_median(depth_mm, sample_x, sample_y)
-                    # 过滤无效值和超出硬件范围的值
-                    if MIN_VALID_Z_MM <= z_mm <= MAX_VALID_Z_MM:
+                if MIN_VALID_Z_MM <= z_mm <= MAX_VALID_Z_MM:
+                    prev_z_mm = last_smoothed_z * 1000.0 if last_smoothed_z > 0 else z_mm
+                    if abs(z_mm - prev_z_mm) < MAX_JUMP_MM:
                         detected = True
                         z_history.append(z_mm)
                         last_wrist = (cx, cy)
+                    else:
+                        print(f"跳变丢弃: z_raw={z_mm/1000.0:.3f} prev={last_smoothed_z:.3f}")
 
-            # 时域平滑：有效则取历史中值，无效则沿用上次平滑值
             if len(z_history) > 0:
-                smoothed_z_mm = float(np.median(z_history))
-                last_smoothed_z = smoothed_z_mm / 1000.0
-            else:
-                smoothed_z_mm = 0.0
+                last_smoothed_z = float(np.median(z_history)) / 1000.0
+
+            # 可视化采样点（蓝色实心点）
+            for (px, py) in sample_points:
+                if 0 <= px < w and 0 <= py < h:
+                    cv2.circle(color, (px, py), 4, (255, 0, 0), -1)
 
             if detected:
                 cv2.circle(color, (cx, cy), 12, (0, 0, 255), 2)
                 cv2.putText(color, f"WRIST {last_smoothed_z:.3f} m",
                             (cx + 15, cy), cv2.FONT_HERSHEY_SIMPLEX,
                             0.7, (0, 0, 255), 2)
-                print(f"wrist=({cx},{cy}) z_raw={z_mm/1000.0:.3f} z_smooth={last_smoothed_z:.3f}")
+                print(f"wrist=({cx},{cy}) z_raw={z_mm/1000.0:.3f} "
+                      f"z_smooth={last_smoothed_z:.3f}")
             elif last_wrist is not None:
-                # 本帧丢检测，沿用上次手腕位置和平滑深度
                 cx, cy = last_wrist
                 cv2.circle(color, (cx, cy), 12, (0, 165, 255), 2)
                 cv2.putText(color, f"WRIST {last_smoothed_z:.3f} m (cached)",
@@ -137,7 +167,7 @@ def main():
                 cv2.putText(color, "NO HAND", (10, 30),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
 
-            cv2.imshow("Depth + Wrist (D2C + smooth)", color)
+            cv2.imshow("Depth + Wrist (multi-point)", color)
             if cv2.waitKey(1) & 0xFF == ord('q'):
                 break
     finally:
