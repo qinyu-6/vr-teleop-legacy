@@ -1,7 +1,7 @@
 """
 OpenNI2 深度 + MediaPipe 手腕采样测试。
 彩色走 OpenCV /dev/video2，深度走 OpenNI2，开启 D2C 对齐。
-多点采样投票 + 时域平滑 + 跳变检测（带连续一致帧解锁）+ 丢帧缓存。
+多点投票 + 时域平滑 + 跳变解锁 + 基于锚点的远端降级。
 """
 
 import os
@@ -20,9 +20,12 @@ SAMPLE_RADIUS = 3
 Z_HISTORY_LEN = 10
 
 MIN_VALID_Z_MM = 500
-MAX_VALID_Z_MM = 2500
-MAX_JUMP_MM = 500          # 单帧跳变阈值放宽
-UNLOCK_FRAMES = 8          # 连续多少帧一致则强制解锁
+MAX_VALID_Z_MM = 1400
+MAX_JUMP_MM = 500
+UNLOCK_FRAMES = 8
+
+# 远端降级时，距离上限（避免无限放大）
+FAR_Z_MAX_MM = 2500.0
 
 
 def sample_depth_median(depth_mm, cx, cy, radius=SAMPLE_RADIUS):
@@ -81,8 +84,11 @@ def main():
     last_wrist = None
     last_smoothed_z = 0.0
 
-    # 连续一致帧解锁机制
     pending_vals = deque(maxlen=UNLOCK_FRAMES)
+
+    # 远端降级锚点
+    anchor_z_mm = 0.0
+    anchor_hand_size = 0.0
 
     print("按 q 退出")
     try:
@@ -106,12 +112,14 @@ def main():
             cx = cy = 0
             z_mm = 0.0
             sample_points = []
+            used_far_fallback = False
 
             if results.multi_hand_landmarks:
                 lm = results.multi_hand_landmarks[0]
                 mp_draw.draw_landmarks(color, lm, mp_hands.HAND_CONNECTIONS)
 
-                for idx in [0, 9, 5]:
+                idx_list = [0, 1, 5, 9, 13, 17]
+                for idx in idx_list:
                     p = lm.landmark[idx]
                     px = int(p.x * w)
                     py = int(p.y * h) + Y_OFFSET
@@ -120,9 +128,19 @@ def main():
                 wrist = lm.landmark[0]
                 cx, cy = int(wrist.x * w), int(wrist.y * h)
 
+                # 当前手部像素尺寸：手腕到中指 MCP
+                mid_mcp = lm.landmark[9]
+                hx = int(mid_mcp.x * w)
+                hy = int(mid_mcp.y * h)
+                hand_size_px = float(np.hypot(hx - cx, hy - cy))
+
                 z_mm = sample_multi_point(depth_mm, sample_points)
 
                 if MIN_VALID_Z_MM <= z_mm <= MAX_VALID_Z_MM:
+                    # 深度有效，更新锚点
+                    anchor_z_mm = z_mm
+                    anchor_hand_size = hand_size_px
+
                     prev_z_mm = last_smoothed_z * 1000.0 if last_smoothed_z > 0 else z_mm
                     if abs(z_mm - prev_z_mm) < MAX_JUMP_MM:
                         detected = True
@@ -130,11 +148,9 @@ def main():
                         last_wrist = (cx, cy)
                         pending_vals.clear()
                     else:
-                        # 与当前平滑值差距大，先挂起观察
                         pending_vals.append(z_mm)
                         if len(pending_vals) == UNLOCK_FRAMES:
                             spread = max(pending_vals) - min(pending_vals)
-                            # 连续 N 帧彼此一致，说明是真移动，不是噪声
                             if spread < MAX_JUMP_MM:
                                 z_history.clear()
                                 z_history.extend(pending_vals)
@@ -148,6 +164,29 @@ def main():
                         else:
                             print(f"跳变挂起({len(pending_vals)}/{UNLOCK_FRAMES}): "
                                   f"z_raw={z_mm/1000.0:.3f} prev={last_smoothed_z:.3f}")
+                else:
+                    # 深度无效，尝试锚点降级
+                    if anchor_z_mm > 0 and anchor_hand_size > 0 and hand_size_px > 0:
+                        ratio = anchor_hand_size / hand_size_px
+                        z_far = anchor_z_mm * ratio
+                        z_far = min(z_far, FAR_Z_MAX_MM)
+                        if z_far >= MAX_VALID_Z_MM:  # 只有明显超出可靠范围才启用降级
+                            z_mm = z_far
+                            used_far_fallback = True
+                            print(f"远端降级: anchor={anchor_z_mm/1000.0:.3f} "
+                                  f"hand_size={hand_size_px:.1f}px -> z_far={z_far/1000.0:.3f} m")
+                        else:
+                            z_mm = 0.0
+                    else:
+                        z_mm = 0.0
+
+                    if z_mm > 0:
+                        detected = True
+                        z_history.append(z_mm)
+                        last_wrist = (cx, cy)
+                        pending_vals.clear()
+                    else:
+                        print("深度采样全无效 (z_mm=0)")
 
             if len(z_history) > 0:
                 last_smoothed_z = float(np.median(z_history)) / 1000.0
@@ -157,12 +196,15 @@ def main():
                     cv2.circle(color, (px, py), 4, (255, 0, 0), -1)
 
             if detected:
-                cv2.circle(color, (cx, cy), 12, (0, 0, 255), 2)
-                cv2.putText(color, f"WRIST {last_smoothed_z:.3f} m",
-                            (cx + 15, cy), cv2.FONT_HERSHEY_SIMPLEX,
-                            0.7, (0, 0, 255), 2)
+                color_circle = (0, 0, 255) if not used_far_fallback else (255, 0, 255)
+                cv2.circle(color, (cx, cy), 12, color_circle, 2)
+                label = f"WRIST {last_smoothed_z:.3f} m"
+                if used_far_fallback:
+                    label += " (far)"
+                cv2.putText(color, label, (cx + 15, cy),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, color_circle, 2)
                 print(f"wrist=({cx},{cy}) z_raw={z_mm/1000.0:.3f} "
-                      f"z_smooth={last_smoothed_z:.3f}")
+                      f"z_smooth={last_smoothed_z:.3f} far={used_far_fallback}")
             elif last_wrist is not None:
                 cx, cy = last_wrist
                 cv2.circle(color, (cx, cy), 12, (0, 165, 255), 2)
@@ -173,7 +215,7 @@ def main():
                 cv2.putText(color, "NO HAND", (10, 30),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
 
-            cv2.imshow("Depth + Wrist (unlock)", color)
+            cv2.imshow("Depth + Wrist (anchor fallback)", color)
             if cv2.waitKey(1) & 0xFF == ord('q'):
                 break
     finally:
