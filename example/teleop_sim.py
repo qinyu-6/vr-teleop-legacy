@@ -88,22 +88,22 @@ _DEXFORCE_RIGHT_ARM_HOME_QPOS = np.array(
 
 ROBOT_CONFIGS = {
     "piper": {
-        "scene_xml": str(_SCENE_DIR / "scene_piper.xml"),
-        "site_name": "piper_ee_site",
-        "site_fallback": "ee_site",
+        "scene_xml": str(_SCENE_DIR / "scene_piper.xml"),#去哪个 XML 文件加载这个机械臂的三维模型
+        "site_name": "piper_ee_site",#这个机械臂的末端（夹爪）在模型里叫什么名字（kinova_ee_site）。程序靠这个名字找位置
+        "site_fallback": "ee_site",#容错与别名，这是为了防止报错准备的“备用名字
         "base_body_name": "piper_base_link",
         "base_body_fallback": "base_link",
-        "home_qpos": np.array([0.0, 0.9, -0.9, 0.0, 0.4, 0.0, 0.0], dtype=np.float64),
-        "position_scale": 1.5,
-        "hand_type": "gripper",
-        "negate_rot_xy": False,
-        "skip_tail_joints": 0,
-        "gripper_actuator_name": "piper_gripper",
+        "home_qpos": np.array([0.0, 0.9, -0.9, 0.0, 0.4, 0.0, 0.0], dtype=np.float64),#机械臂的初始姿态，由 7 个关节的角度组成
+        "position_scale": 1.5,#手移动 1 米，机械臂末端移动 1.5 米
+        "hand_type": "gripper",#末端是普通夹爪（gripper）还是灵巧手（wuji / inspire）
+        "negate_rot_xy": False,#姿态方向修正,控制反转 X 和 Y 轴的旋转方向
+        "skip_tail_joints": 0,#末端执行器关节跳过,告诉 IK（逆运动学）求解器，在算关节角度时，末尾有几个关节不要参与计算
+        "gripper_actuator_name": "piper_gripper",#夹爪的开合电机在模型里叫什么名字
         "gripper_actuator_fallback": "gripper",
-        "gripper_joint_names": ["piper_joint7", "piper_joint8", "joint7", "joint8"],
-        "pinch_max_distance": 0.1,
-        "gripper_max": 0.035,
-        "bimanual": False,
+        "gripper_joint_names": ["piper_joint7", "piper_joint8", "joint7", "joint8"],#夹爪的具体关节名,这个列表存了夹爪所有指节对应的关节名称
+        "pinch_max_distance": 0.1,#大拇指和食指拉开的最远距离阈值（0.1 米）
+        "gripper_max": 0.035,#夹爪完全张开时的最大指令值
+        "bimanual": False,# 双臂控制标志位（Bimanual）是否双臂控制
     },
     "kinova_gripper": {
         "scene_xml": str(_SCENE_DIR / "scene_kinova_gen3.xml"),
@@ -167,23 +167,23 @@ ROBOT_CONFIGS = {
         "bimanual": False,
     },
     "rm65_inspire": {
-        "scene_xml": str(_SCENE_DIR / "scene_rm65_inspire.xml"),
-        "site_name": "rm65_ee_site",
+        "scene_xml": str(_SCENE_DIR / "scene_rm65_inspire.xml"),# 仿真模型文件
+        "site_name": "rm65_ee_site",# 机械臂末端的控制点（IK求解的目标）
         "site_fallback": None,
         "base_body_name": "base_link",
         "base_body_fallback": None,
         "home_qpos": np.array(
             [0.0, -0.522, -1.81, 0.0099, 0.782, 0.0],
             dtype=np.float64,
-        ),
-        "position_scale": 1.5,
-        "hand_type": "inspire",
-        "negate_rot_xy": True,
+        ),# 6轴初始角度
+        "position_scale": 1.5,# 你的手移动10cm，实物机械臂末端移动15cm
+        "hand_type": "inspire",# 告诉程序：末端连的是因时灵巧手
+        "negate_rot_xy": True,# 修正 VR 设备与 RM65 底座的坐标系旋转差异
         "skip_tail_joints": 0,
-        "num_arm_actuators": 6,
-        "num_hand_actuators": 12,
-        "hand_qpos_mapping": [8, 9, 10, 11, 0, 1, 2, 3, 6, 7, 4, 5],
-        "bimanual": False,
+        "num_arm_actuators": 6,# 实物机械臂有 6 个电机
+        "num_hand_actuators": 12,# 实物因时灵巧手有 12 个电机（6个独立+6个耦合）
+        "hand_qpos_mapping": [8, 9, 10, 11, 0, 1, 2, 3, 6, 7, 4, 5],# 最关键的映射：把重定向算出的手部标准角度，映射成实物电机的真实排列顺序
+        "bimanual": False,# 单臂模式
     },
     "rm65_inspire_dual": {
         "scene_xml": str(_SCENE_DIR / "scene_rm65_inspire_dual.xml"),
@@ -220,7 +220,9 @@ ROBOT_CONFIGS = {
 # Gripper helpers
 # ---------------------------------------------------------------------------
 
-
+#夹爪数据映射，作用：把人类手指“捏合的距离”转换成机械臂夹爪“开合的电机控制量
+#inverted=False（比如 Robotiq 夹爪）：捏紧（ratio=0）时，电机值是 gripper_max * 1 = 1（闭合）；张开时是 0。
+#inverted=True（比如 RM65 的 EG2 夹爪）：因为物理结构不同，闭合需要反向的指令，所以映射相反
 def _pinch_to_gripper(
     pinch_distance: float, pinch_max: float, gripper_max: float, inverted: bool = False
 ) -> float:
@@ -233,7 +235,10 @@ def _pinch_to_gripper(
     ratio = clamp_pinch_ratio(pinch_distance, pinch_max)
     return gripper_max * ratio if inverted else gripper_max * (1.0 - ratio)
 
-
+#灵巧手配置文件寻找 (_resolve_hand_config)
+#作用：决定使用哪个“重定向配置文件（YAML）”。
+#逻辑：如果你在命令行手动指定了 --hand-config，就用你的；如果没有，代码会判断你用的是不是 Pico 4 或特定手型，
+#自动去 config/ 文件夹下找对应的默认配置文件。这个 YAML 文件里存的是“人的关节”对应“机械手关节”的角度映射关系
 def _resolve_hand_config(args: argparse.Namespace, hand_type: str, side: str = "right") -> str | None:
     if args.hand_config:
         return args.hand_config
@@ -257,7 +262,7 @@ def _wrist_pose_is_finite(wrist_pose) -> bool:
         for v in wrist_pose
     )
 
-
+#Aloha 双臂机器人单臂控制器
 class ArmController:
     """Per-arm controller for bimanual teleop (Aloha)."""
 
@@ -274,7 +279,7 @@ class ArmController:
         self.ik_data = ik_data
         self.side = side
         self.args = args
-
+        #1. 寻找末端点位 (site_name)，它在模型里找名为 left/gripper 或 right/gripper 的虚拟点。这个点就是你控制的抓手
         site_name = f"{side}/gripper"
         self.site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, site_name)
         if self.site_id == -1:
@@ -287,6 +292,8 @@ class ArmController:
 
         self.arm_joint_ids = []
         self.arm_dof_indices = []
+        #2. 自动提取手臂关节 (arm_joint_ids)核心逻辑：它遍历模型里所有的关节。只要名字是 left/xxx 或 right/xxx（匹配当前手臂），
+        # 并且名字里不包含 finger（排除夹爪的手指），就把这个关节算作“手臂关节”
         for jid in range(model.njnt):
             name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, jid)
             if not name:
@@ -298,7 +305,7 @@ class ArmController:
         home_qpos_default = [0.0, -0.96, 1.16, 0.0, -0.3, 0.0]
         self.arm_home_qpos = np.array(home_qpos_default, dtype=np.float64)
         self.arm_dof_indices = np.array(self.arm_dof_indices, dtype=int)
-
+        #3. 校验初始姿态尺寸检查给定的初始关节角数量，和实际找到的手臂关节数量对不对得上。如果对不上，就禁用正则化（防止程序崩溃）
         if len(self.arm_home_qpos) != len(self.arm_dof_indices):
             print(
                 f"Warning: Home qpos size {len(self.arm_home_qpos)} != "
@@ -313,6 +320,8 @@ class ArmController:
         )
         base_body_name = f"{side}/base_link"
         base_body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, base_body_name)
+        #4. 初始化位姿追踪器 (WristTracker)找到左右臂的底座基坐标系（base_link），并把它传给 WristTracker
+        #因为 Aloha 是双臂，左臂和右臂的基座朝向是相反的。这个 base_xmat 矩阵能保证你向左挥手时，左臂能正确向左，右臂也能正确向左，不会出现镜像错乱
         base_xmat = None
         if base_body_id != -1:
             base_xmat = data.xmat[base_body_id].reshape(3, 3).copy()
@@ -328,7 +337,11 @@ class ArmController:
         self.latest_gripper_cmd = None
 
     # -- pose state shims (keep existing call sites untouched) --------------
-
+    #第一部分：Aloha 单臂控制器的“方法” (ArmController 的后半部分)
+    #这段代码把控制一只手臂所需的“接收数据 -> 求解 -> 发送指令”完整封装了起来
+    #这是什么：@property 是 Python 的特性，它允许你把“方法”当成“属性”来访问。为什么要用：原本你需要写 
+    # arm.tracker.target_position 才能拿到目标位置，太长了。加上这个代理后，你在外面直接写 arm.target_position 就能拿到，代码看起来更清爽。
+    #背后的逻辑：它并没有存新数据，而是直接把请求转发给了内部真正干活的 self.tracker（也就是那个负责平滑和计算残差的 WristTracker）
     @property
     def target_position(self):
         return self.tracker.target_position
@@ -346,7 +359,9 @@ class ArmController:
         return self.tracker.euler_residual
 
     # -- input decoupled from pose math -------------------------------------
-
+    #2. 输入更新接口（解耦设计）
+    #作用：这是写给 AVP（Vision Pro）、Pico 4 等高级设备用的接口。不管设备传进来什么，它只负责接收“目标坐标”和“捏合距离”。
+    #接收到之后，坐标交给 tracker 去平滑防抖，捏合距离换算成夹爪开合指令存在 latest_gripper_cmd 里。
     def update_from_pose(self, robot_position, robot_quaternion) -> None:
         self.tracker.update(robot_position, robot_quaternion)
 
@@ -354,7 +369,9 @@ class ArmController:
         if self.gripper_actuator_id == -1 or pinch_distance is None:
             return
         self.latest_gripper_cmd = pinch_to_gripper(pinch_distance)
-
+    #3. 专属 Quest 3 的数据解析器
+    #为什么要单独写一个：因为 Quest 3 发来的是最原始的 UDP 字符串，需要先切片、解析，再用 transform_vr_to_robot_pose 做坐标轴转换。
+    # 处理完之后，最终还是调用了上面那个 update_from_pose。这体现了架构的扩展性
     def update(self, packet_msg: str) -> None:
         """Quest 3 path: decode UDP message, then update pose / gripper."""
         if self.side == "right":
@@ -372,9 +389,12 @@ class ArmController:
             wrist_quaternion = (wrist_pose[3], wrist_pose[4], wrist_pose[5], wrist_pose[6])
             robot_position, robot_quaternion = transform_vr_to_robot_pose(
                 wrist_position, wrist_quaternion
-            )
-            self.update_from_pose(robot_position, robot_quaternion)
-
+            )#解决空间错位：VR 头显（或你的摄像头）的空间坐标系是：X向右、Y向上、Z向后。而睿尔曼 RM65 实物的底座坐标系是：X向前、Y向左、Z向上
+            self.update_from_pose(robot_position, robot_quaternion)#这个函数通过内部矩阵（参考 util/quaternion.py 里的 _AVP_TO_ROBOT 等）
+            #把坐标轴做了正负翻转和对调，确保你的手、仿真里的模型、实验室的实物，三者的运动方向完全对齐
+    #4. 核心计算：逆运动学 (step_ik)
+    #作用：调用 LM 求解器。注意它传入了 dof_indices=self.arm_dof_indices。
+    # 因为 Aloha 是双臂，这个参数告诉求解器："你只需要算这条手臂的 6 个关节，别管另一条胳膊"，从而实现双臂的独立解算
     def step_ik(self):
         return solve_pose_ik(
             self.model,
@@ -389,7 +409,13 @@ class ArmController:
             dof_indices=self.arm_dof_indices,
             home_qpos=self.arm_home_qpos,
         )
-
+    #5. 最终执行：写入电机 (apply_control)
+    #作用：把 step_ik 算出来的角度，写进 MuJoCo 的 data.ctrl 里。
+    #灵魂判断 if joint_id in self.arm_joint_ids：MuJoCo 的电机列表里既有左臂的电机，也有右臂的电机，还有夹爪的。
+    #这个判断确保了，控制左臂的代码，绝对不可能误改右臂的电机。夹爪指令则是单独覆盖，保证捏合有效
+    #在仿真里：self.data.ctrl 就是发给 MuJoCo 物理引擎的数组
+    #你在 teleop_real.py 里会看到类似的逻辑。函数算出 6 个关节角后，
+    # 会调用 arm.rm_movej_canfd(q_deg, follow=True)（睿尔曼的 CANFD 高频控制接口）直接把角度发给实物电机
     def apply_control(self, q_sol: np.ndarray):
         if self.model.nu:
             for act_id in range(self.model.nu):
@@ -402,8 +428,12 @@ class ArmController:
                         self.data.ctrl[act_id] = q_sol[qadr]
             if self.latest_gripper_cmd is not None and self.gripper_actuator_id != -1:
                 self.data.ctrl[self.gripper_actuator_id] = self.latest_gripper_cmd
-
-
+            
+#第二部分：DexForce 机器人控制器定义 (DexForceArmController 开头)这是一个全新的机械臂控制器，用于控制那个非常复杂的仿人机器人 DexForce
+#DexForce 的 MuJoCo 模型命名非常长且规范（比如左手拇指关节叫 LEFT_T_CMC_ROLL）。
+#ARM_JOINT_SUFFIXES：定义了机械臂的 7 个关节（J1 到 J7）。用列表推导式 [f"J{i}" for i in range(1, 8)] 动态生成，非常优雅。
+#HAND_JOINT_SUFFIXES：定义了一只灵巧手极其复杂的 21 个关节后缀（T 代表大拇指，IF 食指，MF 中指，RF 无名指，LF 小指，还有 MCP、PIP 等指节）
+#在 __init__ 初始化时，代码会遍历这两个列表，自动加上 left/ 或 right/ 前缀，在这个巨大且复杂的模型里，精准找到属于当前手臂和手掌的关节和电机索引
 class DexForceArmController:
     """Per-arm controller for DexForce bimanual teleop."""
 

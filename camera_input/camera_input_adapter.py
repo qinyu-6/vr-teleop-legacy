@@ -8,7 +8,7 @@ import mediapipe as mp
 from openni import openni2
 
 REDIST_PATH = "/home/ljl/project/lingqiaoshou/vr_teleop-master/camera_input/OpenNI-Linux-x64-2.3/Redist"
-COLOR_DEVICE = 0 # 注意这里是 0（你的 Astra 设备号）
+COLOR_DEVICE = 2 # 注意这里是 0（你的 Astra 设备号）
 
 Y_OFFSET = 0
 SAMPLE_RADIUS = 3
@@ -36,8 +36,8 @@ class CameraInputAdapter:
             self._dev.set_image_registration_mode(openni2.IMAGE_REGISTRATION_DEPTH_TO_COLOR)
 
         self._cap = cv2.VideoCapture(camera_id, cv2.CAP_V4L2)
-        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)#640
+        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)#480
 
         self._mp_hands = mp.solutions.hands
         self._hands = self._mp_hands.Hands(
@@ -157,11 +157,19 @@ class CameraInputAdapter:
 
         # 核心映射
         delta_z = self._last_smoothed_z - self._initial_depth
-        x_m = delta_z * DEPTH_SCALE      
+        x_m = -delta_z * DEPTH_SCALE      
         y_m = (wrist.x - self._initial_wrist_x) * SCALE_XY  
         z_m = -(wrist.y - self._initial_wrist_y) * SCALE_XY  
 
         self._latest_wrist_pos_m = np.array([x_m, y_m, z_m], dtype=np.float64)
+         # --- 新增：帧率打印代码 ---
+        import time  # 如果文件开头已经 import time 了，这句可以删掉
+        self._frame_count = getattr(self, '_frame_count', 0) + 1
+        if time.time() - getattr(self, '_last_fps_time', 0) > 1.0:
+            print(f"[Camera FPS] {self._frame_count}")
+            self._frame_count = 0
+            self._last_fps_time = time.time()
+        # -------------------------
 
         if SHOW_DEBUG_VIEW:
             self._mp_draw.draw_landmarks(vis, lm, self._mp_hands.HAND_CONNECTIONS)
