@@ -1,14 +1,15 @@
 """
-摄像头输入适配器：增强左右幅度，优化前后深度识别
+摄像头输入适配器：带预热缓冲与首帧延迟标定功能
 """
 from collections import deque
 import cv2
 import numpy as np
 import mediapipe as mp
 from openni import openni2
+import time
 
 REDIST_PATH = "/home/ljl/project/lingqiaoshou/vr_teleop-master/camera_input/OpenNI-Linux-x64-2.3/Redist"
-COLOR_DEVICE = 2 # 注意这里是 0（你的 Astra 设备号）
+COLOR_DEVICE = 2 
 
 Y_OFFSET = 0
 SAMPLE_RADIUS = 3
@@ -19,9 +20,8 @@ MAX_JUMP_MM = 500
 UNLOCK_FRAMES = 8
 FAR_Z_MAX_MM = 2500.0
 
-# --- 调参区 ---
-SCALE_XY = 3.0    # 左右、上下幅度变大
-DEPTH_SCALE = 1.5 # 前后幅度变大
+SCALE_XY = 3.0    
+DEPTH_SCALE = 1.5 
 SHOW_DEBUG_VIEW = True
 
 class CameraInputAdapter:
@@ -36,21 +36,16 @@ class CameraInputAdapter:
             self._dev.set_image_registration_mode(openni2.IMAGE_REGISTRATION_DEPTH_TO_COLOR)
 
         self._cap = cv2.VideoCapture(camera_id, cv2.CAP_V4L2)
-        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)#640
-        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)#480
+        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
 
-        # self._mp_hands = mp.solutions.hands
-        # self._hands = self._mp_hands.Hands(
-        #     static_image_mode=False, max_num_hands=1,
-        #     min_detection_confidence=0.5, min_tracking_confidence=0.4,
-        # )
         self._mp_hands = mp.solutions.hands
         self._hands = self._mp_hands.Hands(
             static_image_mode=False, 
             max_num_hands=1,
-            model_complexity=1,              # 新增：用标准模型，精度更高
-            min_detection_confidence=0.35,   # 新增：降低门槛，容忍手背
-            min_tracking_confidence=0.3,     # 新增：降低跟踪门槛，不轻易丢帧
+            model_complexity=0, 
+            min_detection_confidence=0.5, 
+            min_tracking_confidence=0.5,
         )
         self._mp_draw = mp.solutions.drawing_utils
 
@@ -67,6 +62,16 @@ class CameraInputAdapter:
         self._initial_depth = None
         self._initial_wrist_x = None
         self._initial_wrist_y = None
+
+        # --- 预热与标定机制变量 ---
+        self._warmup_frames = 30       # 预热丢弃的帧数
+        self._warmup_count = 0
+        self._calib_start_time = None  # 标定开始时间
+        self._calib_lengths = []       # 收集标定期间的指长
+        
+        self._base_lengths = None      # 记录张开手掌时的基准指长
+        self._frame_count = 0
+        self._last_fps_time = time.time()
 
     def _sample_depth_median(self, depth_mm, cx, cy, radius=SAMPLE_RADIUS):
         h, w = depth_mm.shape
@@ -95,10 +100,24 @@ class CameraInputAdapter:
         depth = np.frombuffer(dframe.get_buffer_as_uint16(), dtype=np.uint16)
         depth = depth.reshape((dframe.height, dframe.width)).astype(np.float32)
 
+        if SHOW_DEBUG_VIEW: vis = color.copy()
+
+        # ==========================================
+        # 阶段 1：预热缓冲（丢弃前30帧）
+        # ==========================================
+        if self._warmup_count < self._warmup_frames:
+            self._warmup_count += 1
+            if SHOW_DEBUG_VIEW:
+                cv2.putText(vis, f"System Warming Up... ({self._warmup_count}/{self._warmup_frames})", 
+                            (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+                cv2.imshow("Camera Input", vis)
+                cv2.waitKey(1)
+            return False
+
+        # 预热完毕，开始 AI 处理
         rgb = cv2.cvtColor(color, cv2.COLOR_BGR2RGB)
         results = self._hands.process(rgb)
 
-        if SHOW_DEBUG_VIEW: vis = color.copy()
         if not results.multi_hand_landmarks:
             self._latest_wrist_pos_m = None
             if SHOW_DEBUG_VIEW:
@@ -109,8 +128,66 @@ class CameraInputAdapter:
 
         lm = results.multi_hand_landmarks[0]
         h, w = color.shape[:2]
-        self._latest_landmarks_21x3 = np.array([[p.x, p.y, p.z] for p in lm.landmark], dtype=np.float32)
+        
+        raw_landmarks = np.array([[p.x, p.y, p.z] for p in lm.landmark], dtype=np.float32)
 
+        # ==========================================
+        # 阶段 2：启动延迟标定（延迟2秒确认手张开）
+        # ==========================================
+        tip_indices = [8, 12, 16, 20]
+        
+        if self._base_lengths is None:
+            if self._calib_start_time is None:
+                self._calib_start_time = time.time()
+                
+            elapsed = time.time() - self._calib_start_time
+            
+            if SHOW_DEBUG_VIEW:
+                # 画圈显示当前采样的点
+                for idx in tip_indices:
+                    p = lm.landmark[idx]
+                    cv2.circle(vis, (int(p.x * w), int(p.y * h)), 5, (255, 0, 0), -1)
+                cv2.putText(vis, f"PLEASE OPEN PALM! Calibrating: {max(0, 2.0 - elapsed):.1f}s", 
+                            (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+            
+            # 在2秒内持续记录当前手指长度
+            if elapsed < 2.0:
+                current_lengths = [np.linalg.norm(raw_landmarks[idx, :2] - raw_landmarks[0, :2]) for idx in tip_indices]
+                self._calib_lengths.append(current_lengths)
+            else:
+                # 2秒结束，取历史记录的 90% 分位数作为基准（防止里面混入握拳帧）
+                if len(self._calib_lengths) > 0:
+                    self._base_lengths = np.percentile(np.array(self._calib_lengths), 90, axis=0)
+                    print(f"[Calibration Success] Base lengths: {self._base_lengths}")
+                else:
+                    # 兜底，重新标定
+                    self._calib_start_time = None
+            
+            if SHOW_DEBUG_VIEW:
+                cv2.imshow("Camera Input", vis)
+                if cv2.waitKey(1) & 0xFF == ord('q'): raise KeyboardInterrupt
+            return False # 标定期间不返回数据
+
+        # ==========================================
+        # 阶段 3：正常运动学约束处理
+        # ==========================================
+        for i, idx in enumerate(tip_indices):
+            current_len = np.linalg.norm(raw_landmarks[idx, :2] - raw_landmarks[0, :2])
+            base_len = self._base_lengths[i]
+            
+            if current_len < base_len * 0.6:
+                direction = raw_landmarks[idx, :2] - raw_landmarks[0, :2]
+                if np.linalg.norm(direction) > 1e-5:
+                    new_pos = raw_landmarks[0, :2] + direction * 0.3
+                    raw_landmarks[idx, 0] = new_pos[0]
+                    raw_landmarks[idx, 1] = new_pos[1]
+                    if SHOW_DEBUG_VIEW:
+                        # 用红圈标出被修正的指尖
+                        cv2.circle(vis, (int(new_pos[0]*w), int(new_pos[1]*h)), 5, (0, 0, 255), -1)
+
+        self._latest_landmarks_21x3 = raw_landmarks
+
+        # 后续深度计算逻辑（保持不变）
         thumb_tip = self._latest_landmarks_21x3[4, :2]
         index_tip = self._latest_landmarks_21x3[8, :2]
         self._latest_pinch = float(np.linalg.norm(thumb_tip - index_tip))
@@ -118,13 +195,14 @@ class CameraInputAdapter:
         idx_list = [0, 1, 5, 9, 13, 17]
         points = []
         for idx in idx_list:
-            p = lm.landmark[idx]
-            points.append((int(p.x * w), int(p.y * h) + Y_OFFSET))
+            p = self._latest_landmarks_21x3[idx]
+            points.append((int(p[0] * w), int(p[1] * h) + Y_OFFSET))
 
-        wrist = lm.landmark[0]
-        cx, cy = int(wrist.x * w), int(wrist.y * h)
-        mid_mcp = lm.landmark[9]
-        hx, hy = int(mid_mcp.x * w), int(mid_mcp.y * h)
+        wrist = self._latest_landmarks_21x3[0]
+        cx, cy = int(wrist[0] * w), int(wrist[1] * h)
+        
+        mid_mcp = self._latest_landmarks_21x3[9]
+        hx, hy = int(mid_mcp[0] * w), int(mid_mcp[1] * h)
         hand_size_px = float(np.hypot(hx - cx, hy - cy))
 
         z_mm = self._sample_multi_point(depth, points)
@@ -160,24 +238,21 @@ class CameraInputAdapter:
 
         if self._initial_depth is None:
             self._initial_depth = self._last_smoothed_z
-            self._initial_wrist_x = wrist.x
-            self._initial_wrist_y = wrist.y
+            self._initial_wrist_x = wrist[0]
+            self._initial_wrist_y = wrist[1]
 
-        # 核心映射
         delta_z = self._last_smoothed_z - self._initial_depth
         x_m = -delta_z * DEPTH_SCALE      
-        y_m = (wrist.x - self._initial_wrist_x) * SCALE_XY  
-        z_m = -(wrist.y - self._initial_wrist_y) * SCALE_XY  
+        y_m = (wrist[0] - self._initial_wrist_x) * SCALE_XY  
+        z_m = -(wrist[1] - self._initial_wrist_y) * SCALE_XY  
 
         self._latest_wrist_pos_m = np.array([x_m, y_m, z_m], dtype=np.float64)
-         # --- 新增：帧率打印代码 ---
-        import time  # 如果文件开头已经 import time 了，这句可以删掉
-        self._frame_count = getattr(self, '_frame_count', 0) + 1
-        if time.time() - getattr(self, '_last_fps_time', 0) > 1.0:
+
+        self._frame_count += 1
+        if time.time() - self._last_fps_time > 1.0:
             print(f"[Camera FPS] {self._frame_count}")
             self._frame_count = 0
             self._last_fps_time = time.time()
-        # -------------------------
 
         if SHOW_DEBUG_VIEW:
             self._mp_draw.draw_landmarks(vis, lm, self._mp_hands.HAND_CONNECTIONS)
