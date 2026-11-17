@@ -39,10 +39,18 @@ class CameraInputAdapter:
         self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)#640
         self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)#480
 
+        # self._mp_hands = mp.solutions.hands
+        # self._hands = self._mp_hands.Hands(
+        #     static_image_mode=False, max_num_hands=1,
+        #     min_detection_confidence=0.5, min_tracking_confidence=0.4,
+        # )
         self._mp_hands = mp.solutions.hands
         self._hands = self._mp_hands.Hands(
-            static_image_mode=False, max_num_hands=1,
-            min_detection_confidence=0.5, min_tracking_confidence=0.4,
+            static_image_mode=False, 
+            max_num_hands=1,
+            model_complexity=1,              # 新增：用标准模型，精度更高
+            min_detection_confidence=0.35,   # 新增：降低门槛，容忍手背
+            min_tracking_confidence=0.3,     # 新增：降低跟踪门槛，不轻易丢帧
         )
         self._mp_draw = mp.solutions.drawing_utils
 

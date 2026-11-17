@@ -103,7 +103,7 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
 
                 # --- 接收摄像头数据 ---
                 if camera_input.poll():
-                    # 1. 手腕位姿更新
+                    # 1. 手腕位姿更新 (虽然不控制手臂，但 tracker 还是更新一下，方便以后恢复)
                     wrist = camera_input.get_wrist_pose("right")
                     if wrist is not None:
                         robot_position, robot_quaternion = wrist
@@ -117,49 +117,52 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
                             if result is not None:
                                 latest_hand_qpos = result
 
-                # --- 核心：IK 求解与控制下发 ---
-                if tracker.initialized:
-                    # 启动 1 秒安全锁
-                    if time.time() - start_time < 1.0:
-                        q_target = q_sol.copy()
-                    else:
-                        q_target = solve_pose_ik(
-                            model, ik_data, site_id,
-                            tracker.target_position,
-                            tracker.target_quaternion,
-                            data.qpos[: model.nq],
-                            rot_weight=0.0, # 忽略姿态防止奇异点乱扭
-                            damping=0.01,
-                            current_q_weight=0.1,
-                            home_qpos=home_qpos,
-                            skip_tail_joints=0,
-                        )
+                # =========================================================
+                # 核心修改区：把机械臂的控制注释掉，只保留灵巧手的控制
+                # =========================================================
+                # if tracker.initialized:
+                #     # 启动 1 秒安全锁
+                #     if time.time() - start_time < 1.0:
+                #         q_target = q_sol.copy()
+                #     else:
+                #         q_target = solve_pose_ik(
+                #             model, ik_data, site_id,
+                #             tracker.target_position,
+                #             tracker.target_quaternion,
+                #             data.qpos[: model.nq],
+                #             rot_weight=0.0, # 忽略姿态防止奇异点乱扭
+                #             damping=0.01,
+                #             current_q_weight=0.1,
+                #             home_qpos=home_qpos,
+                #             skip_tail_joints=0,
+                #         )
                         
-                        # 防跳变保护
-                        delta_q = q_target - last_q_target
-                        if np.max(np.abs(np.rad2deg(delta_q[:6]))) > 15.0:
-                            q_target = last_q_target + delta_q * 0.2
+                #         # 防跳变保护
+                #         delta_q = q_target - last_q_target
+                #         if np.max(np.abs(np.rad2deg(delta_q[:6]))) > 15.0:
+                #             q_target = last_q_target + delta_q * 0.2
                         
-                        last_q_target = q_target.copy()
-                        q_sol = q_target
+                #         last_q_target = q_target.copy()
+                #         q_sol = q_target
 
-                    # 3. 写入机械臂电机
-                    if model.nu:
-                        ctrl = data.ctrl.copy()
-                        for i in range(num_arm_actuators):
-                            joint_id = model.actuator_trnid[i, 0]
-                            qadr = model.jnt_qposadr[joint_id]
-                            ctrl[i] = q_sol[qadr]
-                        data.ctrl[:] = ctrl
+                #     # 3. 写入机械臂电机
+                #     if model.nu:
+                #         ctrl = data.ctrl.copy()
+                #         for i in range(num_arm_actuators):
+                #             joint_id = model.actuator_trnid[i, 0]
+                #             qadr = model.jnt_qposadr[joint_id]
+                #             ctrl[i] = q_sol[qadr]
+                #         data.ctrl[:] = ctrl
                     
-                    # 4. 写入灵巧手电机 (带洗牌映射)
-                    if latest_hand_qpos is not None:
-                        mapping = config.get("hand_qpos_mapping")
-                        mapped = latest_hand_qpos[mapping] if mapping else latest_hand_qpos
-                        # 将 12 个手指电机指令写入 data.ctrl 的 6~17 号位置
-                        data.ctrl[num_arm_actuators : num_arm_actuators + num_hand_actuators] = (
-                            mapped[:num_hand_actuators]
-                        )
+                # =========================================================
+                # 只保留灵巧手电机控制
+                if latest_hand_qpos is not None:
+                    mapping = config.get("hand_qpos_mapping")
+                    mapped = latest_hand_qpos[mapping] if mapping else latest_hand_qpos
+                    # 将 12 个手指电机指令写入 data.ctrl 的 6~17 号位置
+                    data.ctrl[num_arm_actuators : num_arm_actuators + num_hand_actuators] = (
+                        mapped[:num_hand_actuators]
+                    )
 
                 # --- 推进仿真 ---
                 mujoco.mj_step(model, data)
