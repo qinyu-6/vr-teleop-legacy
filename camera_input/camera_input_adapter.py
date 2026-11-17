@@ -1,5 +1,5 @@
 """
-摄像头输入适配器：带预热缓冲与首帧延迟标定功能（含拇指尖识别 + d(4,20) 诊断）
+摄像头输入适配器：带预热缓冲与首帧延迟标定功能（含拇指尖/小指尖识别 + d(4,20) 画面诊断）
 """
 from collections import deque
 import cv2
@@ -23,11 +23,6 @@ FAR_Z_MAX_MM = 2500.0
 SCALE_XY = 3.0    
 DEPTH_SCALE = 1.5 
 SHOW_DEBUG_VIEW = True
-
-# 拇指可信性判据阈值（沿用上一版）
-THUMB_MIN_DIST_TO_IP_PX = 8.0
-THUMB_MIN_DIST_TO_PINKY_PX = 25.0
-THUMB_IN_FRAME_MARGIN = 0.02
 
 
 class CameraInputAdapter:
@@ -69,16 +64,15 @@ class CameraInputAdapter:
         self._initial_wrist_x = None
         self._initial_wrist_y = None
 
+        # --- 预热与标定机制变量 ---
         self._warmup_frames = 30
         self._warmup_count = 0
         self._calib_start_time = None
         self._calib_lengths = []
         
-        self._base_lengths = None
+        self._base_lengths = None      # 5维：拇指/食指/中指/无名指/小指
         self._frame_count = 0
         self._last_fps_time = time.time()
-
-        self._last_valid_thumb_tip = None
 
     def _sample_depth_median(self, depth_mm, cx, cy, radius=SAMPLE_RADIUS):
         h, w = depth_mm.shape
@@ -100,25 +94,6 @@ class CameraInputAdapter:
         if not vals: return 0.0
         return float(np.median(vals))
 
-    def _is_thumb_tip_valid(self, raw_landmarks, w, h):
-        tip = raw_landmarks[4, :2]
-        ip  = raw_landmarks[3, :2]
-        pinky = raw_landmarks[20, :2]
-
-        if not (THUMB_IN_FRAME_MARGIN <= tip[0] <= 1.0 - THUMB_IN_FRAME_MARGIN and
-                THUMB_IN_FRAME_MARGIN <= tip[1] <= 1.0 - THUMB_IN_FRAME_MARGIN):
-            return False, "out_of_frame"
-
-        d_tip_ip = float(np.linalg.norm((tip - ip) * np.array([w, h])))
-        if d_tip_ip < THUMB_MIN_DIST_TO_IP_PX:
-            return False, "collapse_to_ip"
-
-        d_tip_pinky = float(np.linalg.norm((tip - pinky) * np.array([w, h])))
-        if d_tip_pinky < THUMB_MIN_DIST_TO_PINKY_PX:
-            return False, "confuse_with_pinky"
-
-        return True, "ok"
-
     def poll(self) -> bool:
         ret, color = self._cap.read()
         if not ret: return False
@@ -128,6 +103,9 @@ class CameraInputAdapter:
 
         if SHOW_DEBUG_VIEW: vis = color.copy()
 
+        # ==========================================
+        # 阶段 1：预热缓冲（丢弃前30帧）
+        # ==========================================
         if self._warmup_count < self._warmup_frames:
             self._warmup_count += 1
             if SHOW_DEBUG_VIEW:
@@ -153,6 +131,9 @@ class CameraInputAdapter:
         
         raw_landmarks = np.array([[p.x, p.y, p.z] for p in lm.landmark], dtype=np.float32)
 
+        # ==========================================
+        # 阶段 2：延迟标定（五指：拇指/食指/中指/无名指/小指）
+        # ==========================================
         tip_indices = [4, 8, 12, 16, 20]
         
         if self._base_lengths is None:
@@ -187,25 +168,27 @@ class CameraInputAdapter:
         # 阶段 3：正常运动学约束处理
         # ==========================================
 
-        # 调试：绿色标出拇指尖 + d(4,20) 诊断（只打印，不改输出）
+        # 调试：绿色 T=拇指尖4，青色 P=小指尖20，画面显示 d(4,20)，不打印
         if SHOW_DEBUG_VIEW:
             tx, ty = int(raw_landmarks[4, 0] * w), int(raw_landmarks[4, 1] * h)
             cv2.circle(vis, (tx, ty), 8, (0, 255, 0), 2)
             cv2.putText(vis, "T", (tx + 8, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+
+            px, py = int(raw_landmarks[20, 0] * w), int(raw_landmarks[20, 1] * h)
+            cv2.circle(vis, (px, py), 8, (255, 255, 0), 2)
+            cv2.putText(vis, "P", (px + 8, py), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
 
             d_4_20 = float(np.linalg.norm((raw_landmarks[4, :2] - raw_landmarks[20, :2]) * np.array([w, h])))
             near_pinky = d_4_20 < 50.0
             diag_color = (0, 0, 255) if near_pinky else (0, 255, 255)
             cv2.putText(vis, f"d(4,20)={d_4_20:.0f}px near20={near_pinky}", (10, 84),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, diag_color, 1)
-            print(f"[ThumbDiag] d(4,20)={d_4_20:.1f}px near20={near_pinky} "
-                  f"4=({raw_landmarks[4,0]:.3f},{raw_landmarks[4,1]:.3f}) "
-                  f"20=({raw_landmarks[20,0]:.3f},{raw_landmarks[20,1]:.3f})")
 
         for i, idx in enumerate(tip_indices):
             current_len = np.linalg.norm(raw_landmarks[idx, :2] - raw_landmarks[0, :2])
             base_len = self._base_lengths[i]
 
+            # 拇指（idx==4）弯曲时投影变化大，阈值放宽；四指维持 0.6
             ratio_thresh = 0.45 if idx == 4 else 0.6
 
             if current_len < base_len * ratio_thresh:
@@ -215,10 +198,12 @@ class CameraInputAdapter:
                     raw_landmarks[idx, 0] = new_pos[0]
                     raw_landmarks[idx, 1] = new_pos[1]
                     if SHOW_DEBUG_VIEW:
+                        # 用红圈标出被修正的指尖
                         cv2.circle(vis, (int(new_pos[0]*w), int(new_pos[1]*h)), 5, (0, 0, 255), -1)
 
         self._latest_landmarks_21x3 = raw_landmarks
 
+        # 后续深度计算逻辑（保持不变）
         thumb_tip = self._latest_landmarks_21x3[4, :2]
         index_tip = self._latest_landmarks_21x3[8, :2]
         self._latest_pinch = float(np.linalg.norm(thumb_tip - index_tip))
