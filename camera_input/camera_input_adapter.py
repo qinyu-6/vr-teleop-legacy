@@ -1,5 +1,5 @@
 """
-摄像头输入适配器：加入大拇指锚点与镜像反转防错
+摄像头输入适配器：带预热缓冲与首帧延迟标定功能（含拇指尖识别）
 """
 from collections import deque
 import cv2
@@ -63,16 +63,13 @@ class CameraInputAdapter:
         self._initial_wrist_x = None
         self._initial_wrist_y = None
 
-        self._warmup_frames = 30       
+        # --- 预热与标定机制变量 ---
+        self._warmup_frames = 30       # 预热丢弃的帧数
         self._warmup_count = 0
-        self._calib_start_time = None  
-        self._calib_lengths = []       
+        self._calib_start_time = None  # 标定开始时间
+        self._calib_lengths = []       # 收集标定期间的指长
         
-        # --- 标定基准变量（包含大拇指） ---
-        self._base_lengths = None      # 4指长度
-        self._base_span = None         # 小指到食指 MCP 的跨度
-        self._thumb_on_left = None     # 大拇指相对于手掌的位置（True: 左, False: 右）
-
+        self._base_lengths = None      # 记录张开手掌时的基准指长（5维：拇指/食指/中指/无名指/小指）
         self._frame_count = 0
         self._last_fps_time = time.time()
 
@@ -99,33 +96,25 @@ class CameraInputAdapter:
     def poll(self) -> bool:
         ret, color = self._cap.read()
         if not ret: return False
-        h, w = color.shape[:2]
         dframe = self._depth_stream.read_frame()
         depth = np.frombuffer(dframe.get_buffer_as_uint16(), dtype=np.uint16)
         depth = depth.reshape((dframe.height, dframe.width)).astype(np.float32)
 
         if SHOW_DEBUG_VIEW: vis = color.copy()
 
+        # ==========================================
+        # 阶段 1：预热缓冲（丢弃前30帧）
+        # ==========================================
         if self._warmup_count < self._warmup_frames:
             self._warmup_count += 1
-
-            # 预热阶段尚未运行 MediaPipe，因此不能访问 lm 或手部关键点
             if SHOW_DEBUG_VIEW:
-                cv2.putText(
-                    vis,
-                    f"System Warming Up... ({self._warmup_count}/{self._warmup_frames})",
-                    (10, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7,
-                    (0, 255, 255),
-                    2,
-                )
+                cv2.putText(vis, f"System Warming Up... ({self._warmup_count}/{self._warmup_frames})", 
+                            (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
                 cv2.imshow("Camera Input", vis)
-                if cv2.waitKey(1) & 0xFF == ord('q'):
-                    raise KeyboardInterrupt
-
+                cv2.waitKey(1)
             return False
 
+        # 预热完毕，开始 AI 处理
         rgb = cv2.cvtColor(color, cv2.COLOR_BGR2RGB)
         results = self._hands.process(rgb)
 
@@ -142,94 +131,68 @@ class CameraInputAdapter:
         
         raw_landmarks = np.array([[p.x, p.y, p.z] for p in lm.landmark], dtype=np.float32)
 
-        # 提取 4 指尖、食指 MCP(5)、小指 MCP(17)、大拇指尖(4)
-        tip_indices = [8, 12, 16, 20]
+        # ==========================================
+        # 阶段 2：启动延迟标定（延迟2秒确认手张开）
+        # ==========================================
+        tip_indices = [4, 8, 12, 16, 20]   # 五指：拇指/食指/中指/无名指/小指
         
         if self._base_lengths is None:
-            # ==========================================
-            # 阶段：标定（收集手掌张开时的基准）
-            # ==========================================
             if self._calib_start_time is None:
                 self._calib_start_time = time.time()
                 
             elapsed = time.time() - self._calib_start_time
             
             if SHOW_DEBUG_VIEW:
+                # 画圈显示当前采样的点（现在会画 4/8/12/16/20 五个蓝点）
+                for idx in tip_indices:
+                    p = lm.landmark[idx]
+                    cv2.circle(vis, (int(p.x * w), int(p.y * h)), 5, (255, 0, 0), -1)
                 cv2.putText(vis, f"PLEASE OPEN PALM! Calibrating: {max(0, 2.0 - elapsed):.1f}s", 
                             (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
             
+            # 在2秒内持续记录当前手指长度
             if elapsed < 2.0:
                 current_lengths = [np.linalg.norm(raw_landmarks[idx, :2] - raw_landmarks[0, :2]) for idx in tip_indices]
                 self._calib_lengths.append(current_lengths)
             else:
+                # 2秒结束，取历史记录的 90% 分位数作为基准（防止里面混入握拳帧）
                 if len(self._calib_lengths) > 0:
                     self._base_lengths = np.percentile(np.array(self._calib_lengths), 90, axis=0)
-                    
-                    # 记录初始的食指-小指跨度
-                    self._base_span = np.linalg.norm(raw_landmarks[5, :2] - raw_landmarks[17, :2])
-                    
-                    # 记录大拇指的位置（根据大拇指尖 x 坐标和手腕 x 坐标对比）
-                    self._thumb_on_left = raw_landmarks[4, 0] < raw_landmarks[0, 0]
-                    
-                    print(f"[Calibration Success] Base lengths: {self._base_lengths}, Span: {self._base_span:.3f}, Thumb Left: {self._thumb_on_left}")
+                    print(f"[Calibration Success] Base lengths (thumb/index/middle/ring/pinky): {self._base_lengths}")
                 else:
+                    # 兜底，重新标定
                     self._calib_start_time = None
             
             if SHOW_DEBUG_VIEW:
                 cv2.imshow("Camera Input", vis)
                 if cv2.waitKey(1) & 0xFF == ord('q'): raise KeyboardInterrupt
-            return False 
+            return False # 标定期间不返回数据
 
         # ==========================================
-        # 阶段：实时检测与镜像防错修正
+        # 阶段 3：正常运动学约束处理
         # ==========================================
-        
-        # 1. 检测当前手掌跨度（食指MCP 到 小指MCP）
-        current_span = np.linalg.norm(raw_landmarks[5, :2] - raw_landmarks[17, :2])
-        
-        # 2. 镜像判定：如果当前跨度太小（手背蜷缩），且大拇指位置发生左右反转，说明 AI 认反了
-        is_mirrored = False
-        if current_span < self._base_span * 0.5: # 跨度严重压缩，说明手指蜷缩了
-            current_thumb_left = raw_landmarks[4, 0] < raw_landmarks[0, 0]
-            if current_thumb_left != self._thumb_on_left:
-                is_mirrored = True
-
-        # 3. 遍历 4 个指尖进行修正
         for i, idx in enumerate(tip_indices):
-            # 如果 AI 发生镜像反转，我们直接假设左右反了
-            if is_mirrored:
-                # 左半边的点（食指/中指）强行归为右半边，右半边归为左半边
-                if i == 0: idx = 20  # 食指变 小指
-                elif i == 1: idx = 16 # 中指变 无名指
-                elif i == 2: idx = 12 # 无名指变 中指
-                elif i == 3: idx = 8  # 小指变 食指
-                
-                # 强制把这根“被误认”的指尖拉向手腕，让它蜷缩
-                direction = raw_landmarks[idx, :2] - raw_landmarks[0, :2]
-                if np.linalg.norm(direction) > 1e-5:
-                    new_pos = raw_landmarks[0, :2] + direction * 0.2
-                    raw_landmarks[idx, 0] = new_pos[0]
-                    raw_landmarks[idx, 1] = new_pos[1]
-                    if SHOW_DEBUG_VIEW:
-                        cv2.circle(vis, (int(new_pos[0]*w), int(new_pos[1]*h)), 5, (0, 0, 255), -1)
-                continue
-
-            # 正常的指长判断
             current_len = np.linalg.norm(raw_landmarks[idx, :2] - raw_landmarks[0, :2])
             base_len = self._base_lengths[i]
-            
-            if current_len < base_len * 0.6:
+
+            # 拇指（idx==4）弯曲时投影变化大，阈值放宽；四指维持 0.6
+            ratio_thresh = 0.45 if idx == 4 else 0.6
+
+            if current_len < base_len * ratio_thresh:
                 direction = raw_landmarks[idx, :2] - raw_landmarks[0, :2]
                 if np.linalg.norm(direction) > 1e-5:
                     new_pos = raw_landmarks[0, :2] + direction * 0.3
                     raw_landmarks[idx, 0] = new_pos[0]
                     raw_landmarks[idx, 1] = new_pos[1]
                     if SHOW_DEBUG_VIEW:
+                        # 用红圈标出被修正的指尖
                         cv2.circle(vis, (int(new_pos[0]*w), int(new_pos[1]*h)), 5, (0, 0, 255), -1)
-            else:
-                if SHOW_DEBUG_VIEW:
-                    p = raw_landmarks[idx]
-                    cv2.circle(vis, (int(p[0]*w), int(p[1]*h)), 5, (0, 255, 0), -1)
+
+        # 调试：单独用绿色标出拇指尖，便于确认身份
+        if SHOW_DEBUG_VIEW:
+            tx, ty = int(raw_landmarks[4, 0] * w), int(raw_landmarks[4, 1] * h)
+            cv2.circle(vis, (tx, ty), 8, (0, 255, 0), 2)
+            cv2.putText(vis, "T", (tx + 8, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
 
         self._latest_landmarks_21x3 = raw_landmarks
 
