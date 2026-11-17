@@ -1,5 +1,6 @@
 """
-摄像头输入适配器：带预热缓冲与首帧延迟标定功能（含拇指尖/小指尖识别 + d(4,20) 画面诊断）
+摄像头输入适配器：带预热缓冲与首帧延迟标定功能
+含：拇指4/小指20/食指8 可视化 + 4/20 对调校正 + 食指弯曲度显示
 """
 from collections import deque
 import cv2
@@ -64,7 +65,6 @@ class CameraInputAdapter:
         self._initial_wrist_x = None
         self._initial_wrist_y = None
 
-        # --- 预热与标定机制变量 ---
         self._warmup_frames = 30
         self._warmup_count = 0
         self._calib_start_time = None
@@ -94,6 +94,48 @@ class CameraInputAdapter:
         if not vals: return 0.0
         return float(np.median(vals))
 
+    @staticmethod
+    def _px_dist(a, b, w, h):
+        d = (a - b) * np.array([w, h])
+        return float(np.linalg.norm(d))
+
+    def _swap_thumb_pinky_if_needed(self, lm, w, h):
+        """
+        检测 4（拇指尖）与 20（小指尖）是否被 MediaPipe 对调。
+        判据：4 离小指链末端 19 更近、且 20 离拇指链末端 3 更近，
+              且两个错位距离都小于各自正确距离。
+        返回 True 表示已交换。
+        """
+        tip_thumb = lm[4, :2]
+        ip_thumb  = lm[3, :2]
+        tip_pinky = lm[20, :2]
+        dip_pinky = lm[19, :2]
+
+        d_4_3   = self._px_dist(tip_thumb, ip_thumb, w, h)
+        d_4_19  = self._px_dist(tip_thumb, dip_pinky, w, h)
+        d_20_19 = self._px_dist(tip_pinky, dip_pinky, w, h)
+        d_20_3  = self._px_dist(tip_pinky, ip_thumb, w, h)
+
+        swapped = (d_4_19 < d_4_3) and (d_20_3 < d_20_19)
+        if swapped:
+            lm[[4, 20]] = lm[[20, 4]]
+        return swapped
+
+    @staticmethod
+    def _finger_flexion(lm, chain):
+        """chain 如 (5,6,7,8)，返回 0~1 弯曲度（0 伸直，1 弯曲）。"""
+        pts = lm[list(chain), :2]
+        segs = np.diff(pts, axis=0)
+        angles = []
+        for i in range(len(segs) - 1):
+            a, b = segs[i], segs[i + 1]
+            na, nb = np.linalg.norm(a), np.linalg.norm(b)
+            if na < 1e-6 or nb < 1e-6:
+                angles.append(0.0); continue
+            c = np.clip(np.dot(a, b) / (na * nb), -1.0, 1.0)
+            angles.append(float(np.arccos(c)))
+        return float(np.mean(angles)) / np.pi
+
     def poll(self) -> bool:
         ret, color = self._cap.read()
         if not ret: return False
@@ -103,9 +145,7 @@ class CameraInputAdapter:
 
         if SHOW_DEBUG_VIEW: vis = color.copy()
 
-        # ==========================================
-        # 阶段 1：预热缓冲（丢弃前30帧）
-        # ==========================================
+        # 阶段 1：预热
         if self._warmup_count < self._warmup_frames:
             self._warmup_count += 1
             if SHOW_DEBUG_VIEW:
@@ -131,15 +171,12 @@ class CameraInputAdapter:
         
         raw_landmarks = np.array([[p.x, p.y, p.z] for p in lm.landmark], dtype=np.float32)
 
-        # ==========================================
-        # 阶段 2：延迟标定（五指：拇指/食指/中指/无名指/小指）
-        # ==========================================
+        # 阶段 2：延迟标定（五指）
         tip_indices = [4, 8, 12, 16, 20]
         
         if self._base_lengths is None:
             if self._calib_start_time is None:
                 self._calib_start_time = time.time()
-                
             elapsed = time.time() - self._calib_start_time
             
             if SHOW_DEBUG_VIEW:
@@ -165,10 +202,11 @@ class CameraInputAdapter:
             return False
 
         # ==========================================
-        # 阶段 3：正常运动学约束处理
+        # 阶段 3：4/20 对调校正
         # ==========================================
+        swapped = self._swap_thumb_pinky_if_needed(raw_landmarks, w, h)
 
-        # 调试：绿色 T=拇指尖4，青色 P=小指尖20，画面显示 d(4,20)，不打印
+        # 可视化：T=拇指4(绿)、P=小指20(青)、I=食指8(黄)；显示 d(4,20)、食指弯曲度
         if SHOW_DEBUG_VIEW:
             tx, ty = int(raw_landmarks[4, 0] * w), int(raw_landmarks[4, 1] * h)
             cv2.circle(vis, (tx, ty), 8, (0, 255, 0), 2)
@@ -178,19 +216,24 @@ class CameraInputAdapter:
             cv2.circle(vis, (px, py), 8, (255, 255, 0), 2)
             cv2.putText(vis, "P", (px + 8, py), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
 
+            ix, iy = int(raw_landmarks[8, 0] * w), int(raw_landmarks[8, 1] * h)
+            cv2.circle(vis, (ix, iy), 8, (0, 255, 255), 2)
+            cv2.putText(vis, "I", (ix + 8, iy), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+
             d_4_20 = float(np.linalg.norm((raw_landmarks[4, :2] - raw_landmarks[20, :2]) * np.array([w, h])))
-            near_pinky = d_4_20 < 50.0
-            diag_color = (0, 0, 255) if near_pinky else (0, 255, 255)
-            cv2.putText(vis, f"d(4,20)={d_4_20:.0f}px near20={near_pinky}", (10, 84),
+            fx_idx = self._finger_flexion(raw_landmarks, (5, 6, 7, 8))
+            tag = "SWAPPED" if swapped else ""
+            diag_color = (0, 0, 255) if swapped else (0, 255, 255)
+            cv2.putText(vis, f"d(4,20)={d_4_20:.0f}px {tag}  fx_idx={fx_idx:.2f}", (10, 84),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, diag_color, 1)
 
+        # ==========================================
+        # 阶段 4：正常运动学约束处理（缩回修正）
+        # ==========================================
         for i, idx in enumerate(tip_indices):
             current_len = np.linalg.norm(raw_landmarks[idx, :2] - raw_landmarks[0, :2])
             base_len = self._base_lengths[i]
-
-            # 拇指（idx==4）弯曲时投影变化大，阈值放宽；四指维持 0.6
             ratio_thresh = 0.45 if idx == 4 else 0.6
-
             if current_len < base_len * ratio_thresh:
                 direction = raw_landmarks[idx, :2] - raw_landmarks[0, :2]
                 if np.linalg.norm(direction) > 1e-5:
@@ -198,12 +241,10 @@ class CameraInputAdapter:
                     raw_landmarks[idx, 0] = new_pos[0]
                     raw_landmarks[idx, 1] = new_pos[1]
                     if SHOW_DEBUG_VIEW:
-                        # 用红圈标出被修正的指尖
                         cv2.circle(vis, (int(new_pos[0]*w), int(new_pos[1]*h)), 5, (0, 0, 255), -1)
 
         self._latest_landmarks_21x3 = raw_landmarks
 
-        # 后续深度计算逻辑（保持不变）
         thumb_tip = self._latest_landmarks_21x3[4, :2]
         index_tip = self._latest_landmarks_21x3[8, :2]
         self._latest_pinch = float(np.linalg.norm(thumb_tip - index_tip))
