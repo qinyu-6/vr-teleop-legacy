@@ -3,7 +3,6 @@ from __future__ import annotations
 import sys
 from pathlib import Path as _Path
 
-# 添加项目根目录和 AnyDexRetarget 库路径
 sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(_Path(__file__).resolve().parent.parent / "third_party" / "AnyDexRetarget"))
 sys.path.insert(0, str(_Path(__file__).resolve().parent.parent / "camera_input"))
@@ -22,6 +21,18 @@ from util.hand_retarget import HandRetargeter, default_inspire_config_path
 from camera_input_adapter import CameraInputAdapter
 
 _SCENE_DIR = Path(__file__).resolve().parent / "scene"
+
+# 12 维 qpos 中前 8 维为四指（每指 2 维），后 4 维为拇指。
+# 单指通道映射尚未确认，这里只做“矛盾诊断”，不改输出。
+FINGER_QPOS_SLICES = {
+    "index":  (0, 1),
+    "middle": (2, 3),
+    "ring":   (4, 5),
+    "pinky":  (6, 7),
+    "thumb":  (8, 9, 10, 11),
+}
+
+CURLED_QPOS_TH = 0.2   # 若某指对应段全部 < 此值，视为“输出仍伸直”
 
 ROBOT_CONFIGS = {
     "rm65_inspire": {
@@ -72,9 +83,6 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
     num_arm_actuators = config["num_arm_actuators"]
     num_hand_actuators = config["num_hand_actuators"]
 
-    start_time = time.time()
-    last_q_target = q_sol.copy()
-
     try:
         with viewer.launch_passive(model, data) as vis:
             vis.cam.azimuth = 140.0
@@ -98,16 +106,22 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
                             if result is not None:
                                 latest_hand_qpos = result
 
-                                # ---- QposDiag：约每 2 秒一次，确认通道语义 ----
+                                # ---- QposDiag：约每 2 秒一次 ----
                                 if int(time.time() * 10) % 20 == 0:
                                     states = camera_input.get_finger_states()
                                     print(f"[QposDiag] qpos={np.round(latest_hand_qpos, 3)} states={states}")
 
+                                # ---- GateDiag：检测说蜷、输出却伸直，打印矛盾 ----
+                                states = camera_input.get_finger_states()
+                                for name, sl in FINGER_QPOS_SLICES.items():
+                                    if states.get(name, 1) == 0:  # 检测说蜷
+                                        seg = np.array(latest_hand_qpos[list(sl)])
+                                        if np.all(seg < CURLED_QPOS_TH):
+                                            print(f"[GateDiag] {name}: st=0 but qpos={np.round(seg,3)} (output straight)")
+
                 # =========================================================
-                # 依然保留你的要求：机械臂不动，只动灵巧手
+                # 机械臂不动，只动灵巧手
                 # =========================================================
-                # if tracker.initialized:
-                #     ... (IK 求解和机械臂控制代码保持注释) ...
 
                 if latest_hand_qpos is not None:
                     mapping = config.get("hand_qpos_mapping")
