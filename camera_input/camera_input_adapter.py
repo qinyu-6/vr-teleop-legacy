@@ -1,6 +1,6 @@
 """
 摄像头输入适配器：带预热缓冲与首帧延迟标定功能
-含：五指可视化 + 4/20 对调校正 + 五指链长比值调试打印
+含：五指可视化 + 4/20 对调校正 + 五指链长比值 EMA/迟滞状态诊断
 """
 from collections import deque
 import cv2
@@ -25,7 +25,6 @@ SCALE_XY = 3.0
 DEPTH_SCALE = 1.5 
 SHOW_DEBUG_VIEW = True
 
-# 五指分段链定义（MediaPipe 编号）
 FINGER_CHAINS = {
     "thumb":  (1, 2, 3, 4),
     "index":  (5, 6, 7, 8),
@@ -33,6 +32,11 @@ FINGER_CHAINS = {
     "ring":   (13, 14, 15, 16),
     "pinky":  (17, 18, 19, 20),
 }
+
+# EMA 平滑系数与迟滞阈值
+LEN_EMA_ALPHA = 0.25
+LEN_CURLED_TH = 0.65   # 平滑比值 < 此值 → 蜷缩
+LEN_STRAIGHT_TH = 0.85 # 平滑比值 > 此值 → 伸展
 
 
 class CameraInputAdapter:
@@ -79,12 +83,16 @@ class CameraInputAdapter:
         self._calib_start_time = None
         self._calib_lengths = []
         
-        self._base_lengths = None        # 5维：指尖到手腕总长基准
-        self._base_chain_segs = None     # dict: finger -> (seg1,seg2,seg3) 基准
+        self._base_lengths = None
+        self._base_chain_segs = None
         self._frame_count = 0
         self._last_fps_time = time.time()
 
         self._latest_index_flexion = 0.0
+
+        # EMA 与迟滞状态
+        self._len_ema = {n: None for n in FINGER_CHAINS}
+        self._len_state = {n: 1 for n in FINGER_CHAINS}  # 1=伸展, 0=蜷缩，初始为伸展
 
     def _sample_depth_median(self, depth_mm, cx, cy, radius=SAMPLE_RADIUS):
         h, w = depth_mm.shape
@@ -113,17 +121,14 @@ class CameraInputAdapter:
 
     @staticmethod
     def _chain_segs(lm, chain):
-        """返回三段长度 (seg1, seg2, seg3)，对应 chain 的 3 段。"""
         pts = lm[list(chain), :2]
         return tuple(float(np.linalg.norm(pts[i + 1] - pts[i])) for i in range(len(chain) - 1))
 
     @staticmethod
     def _chain_total(lm, chain):
-        s = CameraInputAdapter._chain_segs(lm, chain)
-        return float(sum(s))
+        return float(sum(CameraInputAdapter._chain_segs(lm, chain)))
 
     def _swap_thumb_pinky_if_needed(self, lm, w, h):
-        """检测 4（拇指尖）与 20（小指尖）是否被 MediaPipe 对调。返回 True 表示已交换。"""
         tip_thumb = lm[4, :2]
         ip_thumb  = lm[3, :2]
         tip_pinky = lm[20, :2]
@@ -153,6 +158,26 @@ class CameraInputAdapter:
             angles.append(float(np.arccos(c)))
         return float(np.mean(angles)) / np.pi
 
+    def _update_len_states(self, lm):
+        """更新每根手指的 EMA 比值与迟滞状态。返回 (ema_dict, state_dict)。"""
+        if self._base_chain_segs is None:
+            return None, None
+        for name, chain in FINGER_CHAINS.items():
+            cur = self._chain_total(lm, chain)
+            base = sum(self._base_chain_segs[name])
+            ratio = cur / max(base, 1e-6)
+
+            prev = self._len_ema[name]
+            ema = ratio if prev is None else (LEN_EMA_ALPHA * ratio + (1 - LEN_EMA_ALPHA) * prev)
+            self._len_ema[name] = ema
+
+            if ema < LEN_CURLED_TH:
+                self._len_state[name] = 0
+            elif ema > LEN_STRAIGHT_TH:
+                self._len_state[name] = 1
+            # 中间区保持上一状态（迟滞）
+        return dict(self._len_ema), dict(self._len_state)
+
     def poll(self) -> bool:
         ret, color = self._cap.read()
         if not ret: return False
@@ -162,7 +187,6 @@ class CameraInputAdapter:
 
         if SHOW_DEBUG_VIEW: vis = color.copy()
 
-        # 阶段 1：预热
         if self._warmup_count < self._warmup_frames:
             self._warmup_count += 1
             if SHOW_DEBUG_VIEW:
@@ -190,7 +214,7 @@ class CameraInputAdapter:
 
         tip_indices = [4, 8, 12, 16, 20]
         
-        # 阶段 2：延迟标定（五指总长 + 每指三段基准）
+        # 阶段 2：标定
         if self._base_lengths is None:
             if self._calib_start_time is None:
                 self._calib_start_time = time.time()
@@ -209,7 +233,6 @@ class CameraInputAdapter:
             else:
                 if len(self._calib_lengths) > 0:
                     self._base_lengths = np.percentile(np.array(self._calib_lengths), 90, axis=0)
-                    # 记录每指三段基准（用当前帧近似，标定刚结束时手是张开的）
                     self._base_chain_segs = {}
                     for name, chain in FINGER_CHAINS.items():
                         self._base_chain_segs[name] = self._chain_segs(raw_landmarks, chain)
@@ -227,33 +250,28 @@ class CameraInputAdapter:
                 if cv2.waitKey(1) & 0xFF == ord('q'): raise KeyboardInterrupt
             return False
 
-        # ==========================================
         # 阶段 3：4/20 对调校正
-        # ==========================================
         swapped = self._swap_thumb_pinky_if_needed(raw_landmarks, w, h)
 
-        # ==========================================
-        # 调试：每指总长比值（当前 / 基准）
-        # ==========================================
-        if self._base_chain_segs is not None:
-            ratios = {}
-            for name, chain in FINGER_CHAINS.items():
-                cur = self._chain_total(raw_landmarks, chain)
-                base = sum(self._base_chain_segs[name])
-                ratios[name] = cur / max(base, 1e-6)
+        # 更新 EMA + 迟滞状态
+        ema_dict, state_dict = self._update_len_states(raw_landmarks)
 
-            # 约每 5 帧打印一次，避免刷屏；同时画面显示
+        # 调试打印（每 5 帧）+ 画面
+        if ema_dict is not None:
             if self._frame_count % 5 == 0:
-                print("[LenDiag] " + "  ".join(
-                    f"{n[:3]}={ratios[n]:.2f}" for n in ("thumb", "index", "middle", "ring", "pinky")
+                print("[StateDiag] " + "  ".join(
+                    f"{n[:3]}:ema={ema_dict[n]:.2f},st={state_dict[n]}"
+                    for n in ("thumb", "index", "middle", "ring", "pinky")
                 ))
-
             if SHOW_DEBUG_VIEW:
-                txt = (f"len_ratio: T={ratios['thumb']:.2f} I={ratios['index']:.2f} "
-                       f"M={ratios['middle']:.2f} R={ratios['ring']:.2f} P={ratios['pinky']:.2f}")
-                cv2.putText(vis, txt, (10, 132), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 255), 1)
+                txt1 = (f"ema: T={ema_dict['thumb']:.2f} I={ema_dict['index']:.2f} "
+                        f"M={ema_dict['middle']:.2f} R={ema_dict['ring']:.2f} P={ema_dict['pinky']:.2f}")
+                txt2 = (f"st : T={state_dict['thumb']} I={state_dict['index']} "
+                        f"M={state_dict['middle']} R={state_dict['ring']} P={state_dict['pinky']}")
+                cv2.putText(vis, txt1, (10, 132), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
+                cv2.putText(vis, txt2, (10, 152), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 0, 255), 1)
 
-        # 可视化：T=拇指4(绿)、P=小指20(青)、I=食指8(黄)
+        # 可视化 T/P/I
         if SHOW_DEBUG_VIEW:
             tx, ty = int(raw_landmarks[4, 0] * w), int(raw_landmarks[4, 1] * h)
             cv2.circle(vis, (tx, ty), 8, (0, 255, 0), 2)
@@ -274,9 +292,7 @@ class CameraInputAdapter:
             cv2.putText(vis, f"d(4,20)={d_4_20:.0f}px {tag}  fx_idx={fx_idx:.2f}", (10, 84),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, diag_color, 1)
 
-        # ==========================================
-        # 阶段 4：正常运动学约束处理（缩回修正）
-        # ==========================================
+        # 阶段 4：缩回修正（保持原逻辑）
         for i, idx in enumerate(tip_indices):
             current_len = np.linalg.norm(raw_landmarks[idx, :2] - raw_landmarks[0, :2])
             base_len = self._base_lengths[i]
@@ -360,7 +376,7 @@ class CameraInputAdapter:
             self._last_fps_time = time.time()
 
         if SHOW_DEBUG_VIEW:
-            self._mp_draw.draw_landmarks(vis, lm, self._mp_hands.HANDS_CONNECTIONS if hasattr(self._mp_hands, 'HANDS_CONNECTIONS') else self._mp_hands.HAND_CONNECTIONS)
+            self._mp_draw.draw_landmarks(vis, lm, self._mp_hands.HAND_CONNECTIONS)
             cv2.putText(vis, f"delta_pos=({x_m:.2f},{y_m:.2f},{z_m:.2f})", (10, 30), 
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
             cv2.imshow("Camera Input", vis)
@@ -380,6 +396,10 @@ class CameraInputAdapter:
 
     def get_index_flexion(self, side="right"):
         return self._latest_index_flexion
+
+    def get_finger_states(self, side="right"):
+        """返回五指稳定状态 dict: 1=伸展, 0=蜷缩。"""
+        return dict(self._len_state)
 
     def stop(self):
         self._cap.release()
