@@ -1,6 +1,6 @@
 """
 摄像头输入适配器：带预热缓冲与首帧延迟标定功能
-含：五指可视化 + 4/20 对调校正 + 五指链长比值 EMA/迟滞状态诊断
+含：五指可视化 + 4/20 对调校正 + 五指链长比值 EMA/迟滞状态诊断（按手指阈值）
 """
 from collections import deque
 import cv2
@@ -33,10 +33,23 @@ FINGER_CHAINS = {
     "pinky":  (17, 18, 19, 20),
 }
 
-# EMA 平滑系数与迟滞阈值
 LEN_EMA_ALPHA = 0.25
-LEN_CURLED_TH = 0.92   # 平滑比值 < 此值 → 蜷缩
-LEN_STRAIGHT_TH = 0.98 # 平滑比值 > 此值 → 伸展
+
+# 按手指的迟滞阈值（从实测数据反推）
+LEN_CURLED_TH = {
+    "thumb":  0.75,
+    "index":  0.80,
+    "middle": 0.78,
+    "ring":   0.68,
+    "pinky":  0.72,
+}
+LEN_STRAIGHT_TH = {
+    "thumb":  0.90,
+    "index":  0.90,
+    "middle": 0.90,
+    "ring":   0.85,
+    "pinky":  0.85,
+}
 
 
 class CameraInputAdapter:
@@ -90,9 +103,8 @@ class CameraInputAdapter:
 
         self._latest_index_flexion = 0.0
 
-        # EMA 与迟滞状态
         self._len_ema = {n: None for n in FINGER_CHAINS}
-        self._len_state = {n: 1 for n in FINGER_CHAINS}  # 1=伸展, 0=蜷缩，初始为伸展
+        self._len_state = {n: 1 for n in FINGER_CHAINS}
 
     def _sample_depth_median(self, depth_mm, cx, cy, radius=SAMPLE_RADIUS):
         h, w = depth_mm.shape
@@ -159,7 +171,6 @@ class CameraInputAdapter:
         return float(np.mean(angles)) / np.pi
 
     def _update_len_states(self, lm):
-        """更新每根手指的 EMA 比值与迟滞状态。返回 (ema_dict, state_dict)。"""
         if self._base_chain_segs is None:
             return None, None
         for name, chain in FINGER_CHAINS.items():
@@ -171,9 +182,9 @@ class CameraInputAdapter:
             ema = ratio if prev is None else (LEN_EMA_ALPHA * ratio + (1 - LEN_EMA_ALPHA) * prev)
             self._len_ema[name] = ema
 
-            if ema < LEN_CURLED_TH:
+            if ema < LEN_CURLED_TH[name]:
                 self._len_state[name] = 0
-            elif ema > LEN_STRAIGHT_TH:
+            elif ema > LEN_STRAIGHT_TH[name]:
                 self._len_state[name] = 1
             # 中间区保持上一状态（迟滞）
         return dict(self._len_ema), dict(self._len_state)
@@ -214,7 +225,6 @@ class CameraInputAdapter:
 
         tip_indices = [4, 8, 12, 16, 20]
         
-        # 阶段 2：标定
         if self._base_lengths is None:
             if self._calib_start_time is None:
                 self._calib_start_time = time.time()
@@ -250,13 +260,10 @@ class CameraInputAdapter:
                 if cv2.waitKey(1) & 0xFF == ord('q'): raise KeyboardInterrupt
             return False
 
-        # 阶段 3：4/20 对调校正
         swapped = self._swap_thumb_pinky_if_needed(raw_landmarks, w, h)
 
-        # 更新 EMA + 迟滞状态
         ema_dict, state_dict = self._update_len_states(raw_landmarks)
 
-        # 调试打印（每 5 帧）+ 画面
         if ema_dict is not None:
             if self._frame_count % 5 == 0:
                 print("[StateDiag] " + "  ".join(
@@ -271,7 +278,6 @@ class CameraInputAdapter:
                 cv2.putText(vis, txt1, (10, 132), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
                 cv2.putText(vis, txt2, (10, 152), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 0, 255), 1)
 
-        # 可视化 T/P/I
         if SHOW_DEBUG_VIEW:
             tx, ty = int(raw_landmarks[4, 0] * w), int(raw_landmarks[4, 1] * h)
             cv2.circle(vis, (tx, ty), 8, (0, 255, 0), 2)
@@ -292,7 +298,6 @@ class CameraInputAdapter:
             cv2.putText(vis, f"d(4,20)={d_4_20:.0f}px {tag}  fx_idx={fx_idx:.2f}", (10, 84),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, diag_color, 1)
 
-        # 阶段 4：缩回修正（保持原逻辑）
         for i, idx in enumerate(tip_indices):
             current_len = np.linalg.norm(raw_landmarks[idx, :2] - raw_landmarks[0, :2])
             base_len = self._base_lengths[i]
@@ -398,7 +403,6 @@ class CameraInputAdapter:
         return self._latest_index_flexion
 
     def get_finger_states(self, side="right"):
-        """返回五指稳定状态 dict: 1=伸展, 0=蜷缩。"""
         return dict(self._len_state)
 
     def stop(self):
