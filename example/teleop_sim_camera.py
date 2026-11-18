@@ -94,14 +94,7 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
                     if hand_retargeter.available:
                         pts = camera_input.get_landmarks_mediapipe("right")
                         if pts is not None:
-                            # result = hand_retargeter.retarget_mediapipe(pts)
-                            try:
-                                result, verbose = hand_retargeter._retargeter.retarget_verbose(pts, apply_filter=True)
-                                print(f"[RetargetDiag] cost={verbose['cost']:.4f}")
-                            except AttributeError:
-                                result = hand_retargeter.retarget_mediapipe(pts)
-                                print("[RetargetDiag] verbose unavailable, fallback")
-                            
+                            result = hand_retargeter.retarget_mediapipe(pts)
                             if result is not None:
                                 latest_hand_qpos = result
 
