@@ -35,8 +35,8 @@ FINGER_CHAINS = {
 
 # EMA 平滑系数与迟滞阈值
 LEN_EMA_ALPHA = 0.25
-LEN_CURLED_TH = 0.65   # 平滑比值 < 此值 → 蜷缩
-LEN_STRAIGHT_TH = 0.85 # 平滑比值 > 此值 → 伸展
+LEN_CURLED_TH = 0.92   # 平滑比值 < 此值 → 蜷缩
+LEN_STRAIGHT_TH = 0.98 # 平滑比值 > 此值 → 伸展
 
 
 class CameraInputAdapter:
