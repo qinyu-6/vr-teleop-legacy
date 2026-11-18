@@ -1,6 +1,6 @@
 """
 摄像头输入适配器：带预热缓冲与首帧延迟标定功能
-含：拇指4/小指20/食指8 可视化 + 4/20 对调校正 + 食指弯曲度显示
+含：五指可视化 + 4/20 对调校正 + 五指链长比值调试打印
 """
 from collections import deque
 import cv2
@@ -24,6 +24,15 @@ FAR_Z_MAX_MM = 2500.0
 SCALE_XY = 3.0    
 DEPTH_SCALE = 1.5 
 SHOW_DEBUG_VIEW = True
+
+# 五指分段链定义（MediaPipe 编号）
+FINGER_CHAINS = {
+    "thumb":  (1, 2, 3, 4),
+    "index":  (5, 6, 7, 8),
+    "middle": (9, 10, 11, 12),
+    "ring":   (13, 14, 15, 16),
+    "pinky":  (17, 18, 19, 20),
+}
 
 
 class CameraInputAdapter:
@@ -70,9 +79,12 @@ class CameraInputAdapter:
         self._calib_start_time = None
         self._calib_lengths = []
         
-        self._base_lengths = None      # 5维：拇指/食指/中指/无名指/小指
+        self._base_lengths = None        # 5维：指尖到手腕总长基准
+        self._base_chain_segs = None     # dict: finger -> (seg1,seg2,seg3) 基准
         self._frame_count = 0
         self._last_fps_time = time.time()
+
+        self._latest_index_flexion = 0.0
 
     def _sample_depth_median(self, depth_mm, cx, cy, radius=SAMPLE_RADIUS):
         h, w = depth_mm.shape
@@ -99,13 +111,19 @@ class CameraInputAdapter:
         d = (a - b) * np.array([w, h])
         return float(np.linalg.norm(d))
 
+    @staticmethod
+    def _chain_segs(lm, chain):
+        """返回三段长度 (seg1, seg2, seg3)，对应 chain 的 3 段。"""
+        pts = lm[list(chain), :2]
+        return tuple(float(np.linalg.norm(pts[i + 1] - pts[i])) for i in range(len(chain) - 1))
+
+    @staticmethod
+    def _chain_total(lm, chain):
+        s = CameraInputAdapter._chain_segs(lm, chain)
+        return float(sum(s))
+
     def _swap_thumb_pinky_if_needed(self, lm, w, h):
-        """
-        检测 4（拇指尖）与 20（小指尖）是否被 MediaPipe 对调。
-        判据：4 离小指链末端 19 更近、且 20 离拇指链末端 3 更近，
-              且两个错位距离都小于各自正确距离。
-        返回 True 表示已交换。
-        """
+        """检测 4（拇指尖）与 20（小指尖）是否被 MediaPipe 对调。返回 True 表示已交换。"""
         tip_thumb = lm[4, :2]
         ip_thumb  = lm[3, :2]
         tip_pinky = lm[20, :2]
@@ -123,7 +141,6 @@ class CameraInputAdapter:
 
     @staticmethod
     def _finger_flexion(lm, chain):
-        """chain 如 (5,6,7,8)，返回 0~1 弯曲度（0 伸直，1 弯曲）。"""
         pts = lm[list(chain), :2]
         segs = np.diff(pts, axis=0)
         angles = []
@@ -171,9 +188,9 @@ class CameraInputAdapter:
         
         raw_landmarks = np.array([[p.x, p.y, p.z] for p in lm.landmark], dtype=np.float32)
 
-        # 阶段 2：延迟标定（五指）
         tip_indices = [4, 8, 12, 16, 20]
         
+        # 阶段 2：延迟标定（五指总长 + 每指三段基准）
         if self._base_lengths is None:
             if self._calib_start_time is None:
                 self._calib_start_time = time.time()
@@ -192,7 +209,16 @@ class CameraInputAdapter:
             else:
                 if len(self._calib_lengths) > 0:
                     self._base_lengths = np.percentile(np.array(self._calib_lengths), 90, axis=0)
-                    print(f"[Calibration Success] Base lengths (thumb/index/middle/ring/pinky): {self._base_lengths}")
+                    # 记录每指三段基准（用当前帧近似，标定刚结束时手是张开的）
+                    self._base_chain_segs = {}
+                    for name, chain in FINGER_CHAINS.items():
+                        self._base_chain_segs[name] = self._chain_segs(raw_landmarks, chain)
+
+                    print("[Calibration Success] Base total lengths (thumb/index/middle/ring/pinky):")
+                    print(f"  {self._base_lengths}")
+                    print("[Calibration Success] Base chain segs per finger (seg1,seg2,seg3):")
+                    for name, segs in self._base_chain_segs.items():
+                        print(f"  {name}: {tuple(round(s, 1) for s in segs)}")
                 else:
                     self._calib_start_time = None
             
@@ -206,7 +232,28 @@ class CameraInputAdapter:
         # ==========================================
         swapped = self._swap_thumb_pinky_if_needed(raw_landmarks, w, h)
 
-        # 可视化：T=拇指4(绿)、P=小指20(青)、I=食指8(黄)；显示 d(4,20)、食指弯曲度
+        # ==========================================
+        # 调试：每指总长比值（当前 / 基准）
+        # ==========================================
+        if self._base_chain_segs is not None:
+            ratios = {}
+            for name, chain in FINGER_CHAINS.items():
+                cur = self._chain_total(raw_landmarks, chain)
+                base = sum(self._base_chain_segs[name])
+                ratios[name] = cur / max(base, 1e-6)
+
+            # 约每 5 帧打印一次，避免刷屏；同时画面显示
+            if self._frame_count % 5 == 0:
+                print("[LenDiag] " + "  ".join(
+                    f"{n[:3]}={ratios[n]:.2f}" for n in ("thumb", "index", "middle", "ring", "pinky")
+                ))
+
+            if SHOW_DEBUG_VIEW:
+                txt = (f"len_ratio: T={ratios['thumb']:.2f} I={ratios['index']:.2f} "
+                       f"M={ratios['middle']:.2f} R={ratios['ring']:.2f} P={ratios['pinky']:.2f}")
+                cv2.putText(vis, txt, (10, 132), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 255), 1)
+
+        # 可视化：T=拇指4(绿)、P=小指20(青)、I=食指8(黄)
         if SHOW_DEBUG_VIEW:
             tx, ty = int(raw_landmarks[4, 0] * w), int(raw_landmarks[4, 1] * h)
             cv2.circle(vis, (tx, ty), 8, (0, 255, 0), 2)
@@ -243,6 +290,7 @@ class CameraInputAdapter:
                     if SHOW_DEBUG_VIEW:
                         cv2.circle(vis, (int(new_pos[0]*w), int(new_pos[1]*h)), 5, (0, 0, 255), -1)
 
+        self._latest_index_flexion = self._finger_flexion(raw_landmarks, (5, 6, 7, 8))
         self._latest_landmarks_21x3 = raw_landmarks
 
         thumb_tip = self._latest_landmarks_21x3[4, :2]
@@ -312,7 +360,7 @@ class CameraInputAdapter:
             self._last_fps_time = time.time()
 
         if SHOW_DEBUG_VIEW:
-            self._mp_draw.draw_landmarks(vis, lm, self._mp_hands.HAND_CONNECTIONS)
+            self._mp_draw.draw_landmarks(vis, lm, self._mp_hands.HANDS_CONNECTIONS if hasattr(self._mp_hands, 'HANDS_CONNECTIONS') else self._mp_hands.HAND_CONNECTIONS)
             cv2.putText(vis, f"delta_pos=({x_m:.2f},{y_m:.2f},{z_m:.2f})", (10, 30), 
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
             cv2.imshow("Camera Input", vis)
@@ -329,6 +377,9 @@ class CameraInputAdapter:
 
     def get_pinch_distance(self, side="right"):
         return self._latest_pinch
+
+    def get_index_flexion(self, side="right"):
+        return self._latest_index_flexion
 
     def stop(self):
         self._cap.release()
