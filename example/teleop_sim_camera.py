@@ -98,6 +98,11 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
                             if result is not None:
                                 latest_hand_qpos = result
 
+                                # ---- QposDiag：约每 2 秒一次，确认通道语义 ----
+                                if int(time.time() * 10) % 20 == 0:
+                                    states = camera_input.get_finger_states()
+                                    print(f"[QposDiag] qpos={np.round(latest_hand_qpos, 3)} states={states}")
+
                 # =========================================================
                 # 依然保留你的要求：机械臂不动，只动灵巧手
                 # =========================================================
