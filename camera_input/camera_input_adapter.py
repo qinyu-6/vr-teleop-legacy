@@ -1,6 +1,6 @@
 """
 摄像头输入适配器：带预热缓冲与首帧延迟标定功能
-含：五指可视化 + 4/20 对调校正 + 按手指阈值 EMA 状态 + TipDiag + index/middle/pinky TIP 向掌心推
+含：五指可视化 + 4/20 对调校正 + 按手指阈值 EMA 状态 + TipDiag + index/middle/pinky TIP 向掌心推 + IdxChain 诊断
 """
 from collections import deque
 import cv2
@@ -291,6 +291,11 @@ class CameraInputAdapter:
                     d_wrist = float(np.linalg.norm((raw_landmarks[tip_idx, :2] - raw_landmarks[0, :2]) * np.array([w, h])))
                     d_palm  = float(np.linalg.norm((raw_landmarks[tip_idx, :2] - raw_landmarks[9, :2]) * np.array([w, h])))
                     print(f"[TipDiag] {name}: st=0 d_wrist={d_wrist:.0f} d_palm={d_palm:.0f}")
+
+            # ---- IdxChain：只蜷食指时打印 5/6/7/8 像素坐标 ----
+            if state_dict.get("index", 1) == 0:
+                pts = [(int(raw_landmarks[k,0]*w), int(raw_landmarks[k,1]*h)) for k in (5,6,7,8)]
+                print(f"[IdxChain] 5={pts[0]} 6={pts[1]} 7={pts[2]} 8={pts[3]}")
 
         # ---- 对 st=0 的 index/middle/pinky 的 TIP 向掌心推（按手指参数） ----
         if state_dict is not None:
