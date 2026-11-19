@@ -1,6 +1,6 @@
 """
 摄像头输入适配器：带预热缓冲与首帧延迟标定功能
-含：五指可视化 + 4/20 对调校正 + 按手指阈值 EMA 状态 + TipDiag + middle TIP 向掌心推（实验）
+含：五指可视化 + 4/20 对调校正 + 按手指阈值 EMA 状态 + TipDiag + index/middle/pinky TIP 向掌心推
 """
 from collections import deque
 import cv2
@@ -50,9 +50,14 @@ LEN_STRAIGHT_TH = {
     "pinky":  0.85,
 }
 
-# ---- TIP 向掌心推（实验，只对 middle） ----
-PUSH_MIN_D_PALM = 40.0   # 指尖到掌心像素距离超过此值才推
-PUSH_FRACTION = 0.4      # 每帧向掌心靠近 40%
+# ---- TIP 向掌心推（按手指参数） ----
+PUSH_CFG = {
+    # name: (min_d_palm, fraction)
+    "index":  (50.0, 0.45),
+    "middle": (40.0, 0.40),
+    "pinky":  (80.0, 0.50),
+}
+TIP_IDX = {"index": 8, "middle": 12, "pinky": 20}
 
 
 class CameraInputAdapter:
@@ -275,7 +280,7 @@ class CameraInputAdapter:
             if SHOW_DEBUG_VIEW:
                 txt1 = (f"ema: T={ema_dict['thumb']:.2f} I={ema_dict['index']:.2f} "
                         f"M={ema_dict['middle']:.2f} R={ema_dict['ring']:.2f} P={ema_dict['pinky']:.2f}")
-                txt2 = (f"st : T={ema_dict['thumb']:.0f} I={state_dict['index']} "
+                txt2 = (f"st : T={state_dict['thumb']} I={state_dict['index']} "
                         f"M={state_dict['middle']} R={state_dict['ring']} P={state_dict['pinky']}")
                 cv2.putText(vis, txt1, (10, 132), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
                 cv2.putText(vis, txt2, (10, 152), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 0, 255), 1)
@@ -287,13 +292,17 @@ class CameraInputAdapter:
                     d_palm  = float(np.linalg.norm((raw_landmarks[tip_idx, :2] - raw_landmarks[9, :2]) * np.array([w, h])))
                     print(f"[TipDiag] {name}: st=0 d_wrist={d_wrist:.0f} d_palm={d_palm:.0f}")
 
-        # ---- 实验：只对 middle 的 TIP 向掌心推 ----
-        if state_dict is not None and state_dict["middle"] == 0:
+        # ---- 对 st=0 的 index/middle/pinky 的 TIP 向掌心推（按手指参数） ----
+        if state_dict is not None:
             palm_pt = raw_landmarks[9, :2].copy()
-            tip = raw_landmarks[12, :2]
-            d_palm = float(np.linalg.norm((tip - palm_pt) * np.array([w, h])))
-            if d_palm > PUSH_MIN_D_PALM:
-                raw_landmarks[12, :2] = tip + (palm_pt - tip) * PUSH_FRACTION
+            for name, (min_d, frac) in PUSH_CFG.items():
+                if state_dict.get(name, 1) != 0:
+                    continue
+                tip_idx = TIP_IDX[name]
+                tip = raw_landmarks[tip_idx, :2]
+                d_palm = float(np.linalg.norm((tip - palm_pt) * np.array([w, h])))
+                if d_palm > min_d:
+                    raw_landmarks[tip_idx, :2] = tip + (palm_pt - tip) * frac
 
         if SHOW_DEBUG_VIEW:
             tx, ty = int(raw_landmarks[4, 0] * w), int(raw_landmarks[4, 1] * h)
@@ -308,7 +317,6 @@ class CameraInputAdapter:
             cv2.circle(vis, (ix, iy), 8, (0, 255, 255), 2)
             cv2.putText(vis, "I", (ix + 8, iy), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
 
-            # middle TIP 用红点标出（推之后的位置）
             mx, my = int(raw_landmarks[12, 0] * w), int(raw_landmarks[12, 1] * h)
             cv2.circle(vis, (mx, my), 6, (0, 0, 255), -1)
             cv2.putText(vis, "M", (mx + 6, my), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
