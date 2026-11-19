@@ -1,6 +1,6 @@
 """
 摄像头输入适配器：带预热缓冲与首帧延迟标定功能
-含：五指可视化 + 4/20 对调校正 + 按手指阈值 EMA 状态 + TipDiag + index/middle/pinky TIP 向掌心推 + IdxChain 诊断
+含：五指可视化 + 4/20 对调校正 + 按手指阈值 EMA 状态 + TipDiag + middle/pinky TIP 推 + IdxFix 诊断
 """
 from collections import deque
 import cv2
@@ -50,14 +50,12 @@ LEN_STRAIGHT_TH = {
     "pinky":  0.85,
 }
 
-# ---- TIP 向掌心推（按手指参数） ----
+# ---- TIP 向掌心推（index 不在此表，走 IdxFix 诊断） ----
 PUSH_CFG = {
-    # name: (min_d_palm, fraction)
-    "index":  (50.0, 0.45),
     "middle": (40.0, 0.40),
     "pinky":  (80.0, 0.50),
 }
-TIP_IDX = {"index": 8, "middle": 12, "pinky": 20}
+TIP_IDX = {"middle": 12, "pinky": 20}
 
 
 class CameraInputAdapter:
@@ -292,12 +290,7 @@ class CameraInputAdapter:
                     d_palm  = float(np.linalg.norm((raw_landmarks[tip_idx, :2] - raw_landmarks[9, :2]) * np.array([w, h])))
                     print(f"[TipDiag] {name}: st=0 d_wrist={d_wrist:.0f} d_palm={d_palm:.0f}")
 
-            # ---- IdxChain：只蜷食指时打印 5/6/7/8 像素坐标 ----
-            if state_dict.get("index", 1) == 0:
-                pts = [(int(raw_landmarks[k,0]*w), int(raw_landmarks[k,1]*h)) for k in (5,6,7,8)]
-                print(f"[IdxChain] 5={pts[0]} 6={pts[1]} 7={pts[2]} 8={pts[3]}")
-
-        # ---- 对 st=0 的 index/middle/pinky 的 TIP 向掌心推（按手指参数） ----
+        # ---- 对 st=0 的 middle/pinky 的 TIP 向掌心推 ----
         if state_dict is not None:
             palm_pt = raw_landmarks[9, :2].copy()
             for name, (min_d, frac) in PUSH_CFG.items():
@@ -345,6 +338,19 @@ class CameraInputAdapter:
                     raw_landmarks[idx, 1] = new_pos[1]
                     if SHOW_DEBUG_VIEW:
                         cv2.circle(vis, (int(new_pos[0]*w), int(new_pos[1]*h)), 5, (0, 0, 255), -1)
+
+        # ---- index 修正诊断：只打印“若触发会改成什么”，不写回 ----
+        if state_dict is not None and state_dict.get("index", 1) == 0 and self._base_chain_segs is not None:
+            p6 = raw_landmarks[6, :2]
+            p7 = raw_landmarks[7, :2]
+            p8 = raw_landmarks[8, :2]
+            seg67 = float(np.linalg.norm((p7 - p6) * np.array([w, h])))
+            seg78 = float(np.linalg.norm((p8 - p7) * np.array([w, h])))
+            base2_px = float(self._base_chain_segs["index"][1]) * max(w, h)
+            base3_px = float(self._base_chain_segs["index"][2]) * max(w, h)
+            will_trigger = (seg67 < base2_px * 0.3) or (seg78 < base3_px * 0.3)
+            print(f"[IdxFix] st=0 seg67={seg67:.0f} seg78={seg78:.0f} "
+                  f"base2={base2_px:.0f} base3={base3_px:.0f} trigger={will_trigger}")
 
         self._latest_index_flexion = self._finger_flexion(raw_landmarks, (5, 6, 7, 8))
         self._latest_landmarks_21x3 = raw_landmarks
