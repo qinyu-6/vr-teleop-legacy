@@ -14,8 +14,9 @@
 .
 ├── README.md                          # 本说明文档
 ├── .gitignore                         # 保持 third_party/ 与 OpenNI2 运行目录被忽略（切版本不误删），仅放行 03_runtime_assets/
-├── 01_docs/                           # 【文档分类】历史版本对照表、回退指南与原始文档
-│   ├── 历史版本与回退指南.md           # 全部 12 个分支 / 29 个提交清单与回退运行操作指南
+├── 01_docs/                           # 【文档分类】历史版本对照表、新电脑复刻指南与原始文档
+│   ├── 新电脑复刻与GitHub迁移完整指南.md # 双仓库从零复刻、硬件联调与 GitHub 推送总指南
+│   ├── 历史版本与回退指南.md           # 全部 12 个分支 / 30 个提交清单与回退运行操作指南
 │   ├── 原始_README.md                 # 原仓库根目录 README.md 备份
 │   └── model_notes.txt                # 原 learn_model/model.txt 学习笔记
 ├── 02_environment/                    # 【环境分类】Conda / pip / uv 清单与一键初始化脚本
@@ -73,4 +74,6 @@ git checkout backup/before-rollback
 git checkout master
 ```
 
-更多细节（包括历史提交中 `REDIST_PATH` 硬编码路径在新电脑上的软链接兼容办法）请参阅 [`01_docs/历史版本与回退指南.md`](./01_docs/%E5%8E%86%E5%8F%B2%E7%89%88%E6%9C%AC%E4%B8%8E%E5%9B%9E%E9%80%80%E6%8C%87%E5%8D%97.md)。
+更多细节（包括历史提交中 `REDIST_PATH` 硬编码路径在新电脑上的软链接兼容办法）请参阅：
+- **全部版本清单与回退指南**：[`01_docs/历史版本与回退指南.md`](./01_docs/%E5%8E%86%E5%8F%B2%E7%89%88%E6%9C%AC%E4%B8%8E%E5%9B%9E%E9%80%80%E6%8C%87%E5%8D%97.md)
+- **新电脑完整复刻与双仓库迁移指南**：[`01_docs/新电脑复刻与GitHub迁移完整指南.md`](./01_docs/%E6%96%B0%E7%94%B5%E8%84%91%E5%A4%8D%E5%88%BB%E4%B8%8EGitHub%E8%BF%81%E7%A7%BB%E5%AE%8C%E6%95%B4%E6%8C%87%E5%8D%97.md)
