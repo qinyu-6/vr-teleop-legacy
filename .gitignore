@@ -34,3 +34,10 @@ example/scene/rm65_inspire_dual_assets/
 # IDE
 .vscode/
 .idea/
+
+# 允许跟踪精简运行时资产包（约 16 MB，含 Inspire Hand STL/OBJ/URDF、RM65 STL 与 OpenNI2 Redist）
+!03_runtime_assets/
+!03_runtime_assets/**
+!03_runtime_assets/**/*.stl
+!03_runtime_assets/**/*.STL
+!03_runtime_assets/**/*.obj
